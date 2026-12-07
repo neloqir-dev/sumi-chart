@@ -1650,7 +1650,7 @@ impl App {
         }
         let now = ui.input(|i| i.time);
         if self.watch_pick.is_empty() {
-            ui.add(egui::Label::new(egui::RichText::new(t("⌘/Ctrl・Shift+クリックで複数選んでダウンロード", "⌘/Ctrl or Shift-click to select and download")).color(th.dim).size(10.5)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(t("⌘/Ctrl・Shift+クリックで複数選択", "⌘/Ctrl or Shift-click to select")).color(th.dim).size(10.5)).wrap());
         } else {
             let mut clear = false;
             ui.horizontal_wrapped(|ui| {

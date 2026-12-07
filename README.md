@@ -4,6 +4,12 @@
 MetaTrader 5(MT5)とつなぐと、MT5 で見られる銘柄の足を、過去までさかのぼってチャートに出せます。
 動くのを確かめたのは Mac(アプリ版・ブラウザ版、Mac 版の MT5)だけです。Windows・Linux はビルドできる作りですが、試していません。
 
+![4つに分けた画面(BTCUSDT 1時間足・ETHUSDT 4時間足・USDJPY 日足・日経平均 日足)](docs/images/screenshot-grid.png)
+
+![1つのチャート(BTCUSDT 1時間足に移動平均・出来高・RSI)](docs/images/screenshot-single.png)
+
+画面は 2026-12-08 にブラウザ版で撮ったものです。値段は撮ったときの実際の相場で、リストや設定は見本用の初期のままです。
+
 > **個人で使うための道具です。** 売買はしません。表示する値段や指標は、投資の判断をすすめるものではありません。
 > TradingView・MetaQuotes(MT5)・Yahoo・Binance とは関係がありません。
 
