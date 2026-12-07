@@ -10,6 +10,8 @@ MetaTrader 5(MT5)とつなぐと、MT5 で見られる銘柄の足を、過去�
 
 ![線を引いたチャート(BTCUSDT 1時間足にトレンドライン・水平線・四角・フィボナッチ)](docs/images/screenshot-drawing.png)
 
+![スクリーナー(リストの銘柄を RSI・移動平均との差・出来高で並べる)](docs/images/screenshot-screener.png)
+
 <img src="docs/images/screenshot-phone.png" width="320" alt="スマートフォンの幅で開いた画面(BTCUSDT 1時間足に移動平均・出来高・RSI)">
 
 画面は 2026-12-08 にブラウザ版で撮ったものです。値段は撮ったときの実際の相場で、リストや設定は見本用の初期のままです。
