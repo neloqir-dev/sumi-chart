@@ -10,7 +10,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-latest
+    # Mac の実行マシンは混んでいて待たされやすいので、Linux で動かす
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
