@@ -4,7 +4,7 @@
 MetaTrader 5(MT5)とつなぐと、MT5 で見られる銘柄の足を、過去までさかのぼってチャートに出せます。
 動くのを確かめたのは Mac(アプリ版・ブラウザ版、Mac 版の MT5)だけです。Windows・Linux はビルドできる作りですが、試していません。
 
-![4つに分けた画面(BTCUSDT 1時間足・ETHUSDT 4時間足・USDJPY 日足・日経平均 日足)](docs/images/screenshot-grid.png)
+![4つに分けた画面(BTCUSDT 1時間足・ETHUSDT 4時間足・USDJPY 日足・金先物 日足)](docs/images/screenshot-grid.png)
 
 ![1つのチャート(BTCUSDT 1時間足に移動平均・出来高・RSI)](docs/images/screenshot-single.png)
 
@@ -120,4 +120,12 @@ SumiBridge は**売買もネットへの接続もしません**。MT5 のフォ�
 ## ライセンス
 
 MIT License(`LICENSE`)。
-TradingView・MetaTrader・Yahoo・Binance・Claude は、それぞれの会社の商標です。
+
+### 商標
+
+- MetaTrader・MetaTrader 5・MT5・MQL5 は MetaQuotes Ltd の登録商標です
+- TradingView は TradingView, Inc. の登録商標です
+- Yahoo は Yahoo Inc.、Binance は Binance Holdings Ltd.、Claude は Anthropic PBC の商標です
+- 「日経平均」「日経225」は株式会社日本経済新聞社の商標です。指数の値は Yahoo Finance から、使う人がそれぞれの端末で取得します(このリポジトリには入っていません)
+
+Sumi Chart はこれらの会社と関係がなく、承認や推奨を受けたものではありません。
