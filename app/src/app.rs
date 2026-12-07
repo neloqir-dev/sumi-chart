@@ -1,0 +1,3524 @@
+//! アプリ全体: ツールバー、描画ツール、銘柄リスト、チャートの分割表示、各種の設定窓。
+
+use crate::chart::{Cx, Pane};
+use crate::net::{self, Net, NetMsg};
+use serde_json::{json, Value};
+use crate::data::{self, Hub, Tf};
+use crate::model::*;
+use crate::t;
+use crate::theme::{c32, Theme, ThemeKind};
+use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use sumi_core::indicators::{self, PALETTE};
+use sumi_core::script::{Script, EXAMPLES};
+
+/// (列, 行)
+const LAYOUTS: [(usize, usize); 8] = [(1, 1), (2, 1), (1, 2), (3, 1), (2, 2), (3, 2), (4, 2), (3, 3)];
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    panes: Vec<PaneCfg>,
+    /// 別ウィンドウに出したチャート(端末ごと。次に起動したときも開き直す)
+    pops: Vec<PaneCfg>,
+    layout: usize,
+    active: usize,
+    watch: Vec<String>,
+    drawings: HashMap<String, Vec<Drawing>>,
+    alerts: Vec<Alert>,
+    scripts: Vec<ScriptDoc>,
+    theme: ThemeKind,
+    jp_candles: bool,
+    tz_min: i32,
+    magnet: bool,
+    sync_symbol: bool,
+    sync_tf: bool,
+    sync_cross: bool,
+    show_side: bool,
+    yahoo_proxy: String,
+    draw_color: [u8; 4],
+    next_uid: u64,
+    english: bool,
+    /// 銘柄リスト(複数持てる)
+    lists: Vec<WatchList>,
+    list_sel: usize,
+    /// すべての画面で共通の指標
+    global_inds: Vec<IndCfg>,
+    add_global: bool,
+    /// 分割したときの列の幅・行の高さの比
+    col_w: Vec<f32>,
+    row_h: Vec<f32>,
+    custom_candles: bool,
+    up_rgb: [u8; 3],
+    down_rgb: [u8; 3],
+    bg_custom: bool,
+    bg_rgb: [u8; 3],
+    /// 入力した銘柄が MT5 にあれば、MT5 から取る(既定でオン)
+    mt5_pref: bool,
+    sync_url: String,
+    sync_key: String,
+    /// 自動同期を止めている(既定は自動で同期する)
+    sync_manual_only: bool,
+    sync_rev: i64,
+    sync_hash: u64,
+    ai_key: String,
+    ai_model: String,
+    templates: Vec<IndTemplate>,
+    keep_tool: bool,
+    lock_draw: bool,
+    hide_draw: bool,
+    hide_legend: bool,
+    alert_webhook: String,
+}
+
+/// 端末ごとに持つ項目。同期では送らないし、受け取っても上書きしない
+const LOCAL_KEYS: [&str; 12] = ["pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_rev", "sync_hash", "ai_key", "yahoo_proxy", "show_side", "watch", "active"];
+
+fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        let ind = |uid: u64, id: &str, params: &[f64]| IndCfg::new(uid, IndKind::Builtin(id.into()), params.to_vec());
+        let list = |name: &str, syms: &[&str]| WatchList { name: name.into(), symbols: syms.iter().map(|s| s.to_string()).collect() };
+        Saved {
+            panes: vec![PaneCfg {
+                symbol: "BINANCE:BTCUSDT".into(),
+                tf: Tf::H1,
+                kind: ChartKind::Candle,
+                log: false,
+                compare: Vec::new(),
+                vp: false,
+                inds: vec![ind(1, "ema", &[20.0, 0.0]), ind(2, "sma", &[75.0, 0.0]), ind(3, "volume", &[20.0]), ind(4, "rsi", &[14.0, 0.0])],
+            }],
+            layout: 0,
+            active: 0,
+            watch: Vec::new(),
+            lists: vec![
+                list("メイン", &["BINANCE:BTCUSDT", "BINANCE:ETHUSDT", "BINANCE:SOLUSDT", "YAHOO:USDJPY=X", "YAHOO:EURUSD=X", "YAHOO:^N225", "YAHOO:7203.T", "YAHOO:^GSPC", "YAHOO:AAPL", "YAHOO:NVDA"]),
+                list("FX", &["YAHOO:USDJPY=X", "YAHOO:EURJPY=X", "YAHOO:GBPJPY=X", "YAHOO:AUDJPY=X", "YAHOO:EURUSD=X", "YAHOO:GBPUSD=X"]),
+                list("日本株", &["YAHOO:^N225", "YAHOO:7203.T", "YAHOO:6758.T", "YAHOO:9984.T", "YAHOO:8306.T", "YAHOO:6861.T"]),
+            ],
+            list_sel: 0,
+            global_inds: Vec::new(),
+            add_global: false,
+            col_w: Vec::new(),
+            row_h: Vec::new(),
+            custom_candles: false,
+            up_rgb: [226, 88, 62],
+            down_rgb: [74, 134, 197],
+            bg_custom: false,
+            bg_rgb: [21, 19, 17],
+            mt5_pref: true,
+            sync_url: String::new(),
+            sync_key: String::new(),
+            sync_manual_only: false,
+            sync_rev: 0,
+            sync_hash: 0,
+            ai_key: String::new(),
+            ai_model: net::AI_MODELS[0].0.to_string(),
+            templates: Vec::new(),
+            keep_tool: false,
+            lock_draw: false,
+            hide_draw: false,
+            hide_legend: false,
+            alert_webhook: String::new(),
+            drawings: HashMap::new(),
+            pops: Vec::new(),
+            alerts: Vec::new(),
+            scripts: EXAMPLES.iter().map(|(n, s)| ScriptDoc { name: n.to_string(), src: s.to_string() }).collect(),
+            theme: ThemeKind::Sumi,
+            jp_candles: true,
+            tz_min: 540,
+            magnet: true,
+            sync_symbol: false,
+            sync_tf: false,
+            sync_cross: true,
+            show_side: true,
+            yahoo_proxy: String::new(),
+            draw_color: PALETTE[0],
+            next_uid: 100,
+            english: false,
+        }
+    }
+}
+
+/// バーリプレイ: cut より後の足を隠し、1本ずつ進める
+struct Replay {
+    cut: i64,
+    playing: bool,
+    /// 1秒あたりに進める本数
+    speed: f32,
+    next: f64,
+}
+
+pub struct App {
+    s: Saved,
+    panes: Vec<Pane>,
+    /// 別ウィンドウのチャート(番号, 画面, 銘柄の入力欄)
+    pops: Vec<(u64, Pane, String)>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    next_pop: u64,
+    /// ブラウザ版で「新しい窓」として開かれた、チャート1つだけの窓。設定は保存も同期もしない
+    solo: bool,
+    hub: Hub,
+    tool: Tool,
+    pending: Vec<(i64, f64)>,
+    selected: Option<(String, usize)>,
+    compiled: HashMap<String, (u64, Result<Script, String>)>,
+    cross: Option<(i64, usize)>,
+    sym_input: String,
+    watch_input: String,
+    show_inds: bool,
+    ind_filter: String,
+    ind_settings: Option<(usize, u64)>,
+    show_scripts: bool,
+    script_sel: usize,
+    show_settings: bool,
+    toasts: Vec<(String, f64)>,
+    theme_applied: Option<u64>,
+    net: Net,
+    settings_tab: u8,
+    sync_status: String,
+    sync_busy: bool,
+    sync_manual: bool,
+    sync_pulled: bool,
+    sync_next: f64,
+    sync_poll: f64,
+    sync_pending: u64,
+    show_ai: bool,
+    ai_input: String,
+    /// APIに送る会話そのもの
+    ai_msgs: Vec<Value>,
+    /// 画面に出す会話(自分の発言か, 本文)
+    ai_view: Vec<(bool, String)>,
+    ai_busy: bool,
+    ai_err: Option<String>,
+    ai_attach: bool,
+    list_rename: Option<String>,
+    drag_pane: Option<usize>,
+    #[allow(dead_code)]
+    profile_input: String,
+    replay: Option<Replay>,
+    cmp_input: String,
+    tpl_name: String,
+    /// 元に戻す・やり直すための控え(描画・画面ごとの設定・共通指標・分割)
+    undo: Vec<String>,
+    redo: Vec<String>,
+    snap_cur: String,
+    snap_next: f64,
+    show_screener: bool,
+    show_bt: bool,
+    show_mt5: bool,
+    /// 銘柄の候補の窓が出ている場所(クリックで入力欄の焦点が外れても、候補を選べるように覚えておく)
+    pop_rects: HashMap<&'static str, Rect>,
+    warm_next: f64,
+    /// ウォッチリストで今見えている行の銘柄(値段の取得と MT5 の先読みはここだけ)
+    watch_vis: Vec<String>,
+    /// リストの選択欄の絞り込み
+    list_filter: String,
+    /// 大きなリストの一括取り寄せは、2回押して始める(そのリストの番号と押した時刻)
+    dl_confirm: Option<(u64, f64)>,
+    /// ウォッチリストで選んだ銘柄(⌘/Ctrl・Shift を押しながらクリック)。どのリストでの選択か・起点の行
+    watch_pick: std::collections::HashSet<String>,
+    watch_pick_list: usize,
+    watch_anchor: Option<usize>,
+    mt5_syms: Vec<[String; 3]>,
+    mt5_ea: bool,
+    mt5_err: Option<String>,
+    mt5_filter: String,
+    mt5_next: f64,
+    /// 一括取り寄せ: 選んだ分類と時間足、サーバーから届いた進み具合
+    bulk_groups: Vec<String>,
+    bulk_tfs: [bool; 11],
+    bulk: Option<Value>,
+    bulk_next: f64,
+    /// 一括取り寄せに足す銘柄(分類とは別に、名前で指定)
+    bulk_extra: String,
+    /// リストへまとめて貼り付ける銘柄(開いているときだけ Some)
+    list_paste: Option<String>,
+    bt_sel: usize,
+    scr_sort: (usize, bool),
+    scr_filter: u8,
+    scr_all: bool,
+    scr_cache: HashMap<String, (u64, [f64; 6])>,
+    #[allow(dead_code)]
+    csv_tx: std::sync::mpsc::Sender<(String, Vec<u8>)>,
+    csv_rx: std::sync::mpsc::Receiver<(String, Vec<u8>)>,
+}
+
+fn en_param(name: &'static str) -> &'static str {
+    if crate::is_ja() {
+        return name;
+    }
+    match name {
+        "期間" => "Length",
+        "ソース" => "Source",
+        "倍率" => "Mult",
+        "ATR期間" => "ATR length",
+        "短期" => "Fast",
+        "長期" => "Slow",
+        "シグナル" => "Signal",
+        "MA期間" => "MA length",
+        "平滑" => "Smooth",
+        "最短" => "Shortest",
+        "間隔" => "Step",
+        "乖離%" => "Percent",
+        "転換線" => "Tenkan",
+        "基準線" => "Kijun",
+        "先行スパンB" => "Senkou B",
+        "開始" => "Start",
+        "加速" => "Increment",
+        "最大" => "Max",
+        "左右の本数" => "Bars each side",
+        "RSI期間" => "RSI length",
+        "ストキャス期間" => "Stoch length",
+        "短" => "Short",
+        "中" => "Mid",
+        "長" => "Long",
+        other => other,
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut s: Saved = cc.storage.and_then(|st| eframe::get_value(st, eframe::APP_KEY)).unwrap_or_default();
+        if s.panes.is_empty() {
+            s.panes = Saved::default().panes;
+        }
+        s.layout = s.layout.min(LAYOUTS.len() - 1);
+        // 以前の版の「1つだけのリスト」を引き継ぐ
+        if !s.watch.is_empty() {
+            let old = std::mem::take(&mut s.watch);
+            if s.lists.first().is_some_and(|l| l.symbols != old) {
+                s.lists[0].symbols = old;
+            }
+        }
+        if s.lists.is_empty() {
+            s.lists = Saved::default().lists;
+        }
+        let panes: Vec<Pane> = s.panes.iter().cloned().map(Pane::new).collect();
+        let mut pops: Vec<(u64, Pane, String)> = s.pops.iter().cloned().enumerate().map(|(k, c)| (k as u64 + 1, Pane::new(c), String::new())).collect();
+        // ブラウザ版: ?solo=画面の番号 で開かれたら、その画面1つだけを映す
+        let solo_idx = solo_param();
+        if let Some(i) = solo_idx {
+            let cfg = s.panes.get(i).or(s.panes.first()).cloned().unwrap_or_else(|| Saved::default().panes[0].clone());
+            pops = vec![(1, Pane::new(cfg), String::new())];
+            // 元の窓の設定を書き換えないよう、同期も止める(保存は save で止める)
+            s.sync_manual_only = true;
+        }
+        let next_pop = pops.len() as u64 + 1;
+        let (csv_tx, csv_rx) = std::sync::mpsc::channel();
+        let mut app = App {
+            pops,
+            next_pop,
+            solo: solo_idx.is_some(),
+            csv_tx,
+            csv_rx,
+            hub: Hub::new(cc.egui_ctx.clone()),
+            net: Net::new(cc.egui_ctx.clone()),
+            settings_tab: 0,
+            sync_status: String::new(),
+            sync_busy: false,
+            sync_manual: false,
+            sync_pulled: false,
+            sync_next: 0.0,
+            sync_poll: 0.0,
+            sync_pending: 0,
+            show_ai: false,
+            ai_input: String::new(),
+            ai_msgs: Vec::new(),
+            ai_view: Vec::new(),
+            ai_busy: false,
+            ai_err: None,
+            ai_attach: true,
+            list_rename: None,
+            drag_pane: None,
+            profile_input: "2".into(),
+            replay: None,
+            cmp_input: String::new(),
+            tpl_name: String::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            snap_cur: String::new(),
+            snap_next: 0.0,
+            show_screener: false,
+            show_bt: false,
+            show_mt5: false,
+            pop_rects: HashMap::new(),
+            warm_next: 0.0,
+            watch_vis: Vec::new(),
+            list_filter: String::new(),
+            dl_confirm: None,
+            watch_pick: std::collections::HashSet::new(),
+            watch_pick_list: 0,
+            watch_anchor: None,
+            mt5_syms: Vec::new(),
+            mt5_ea: false,
+            mt5_err: None,
+            mt5_filter: String::new(),
+            mt5_next: 0.0,
+            bulk_groups: vec!["Forex".into()],
+            // 1・3・5分足は1銘柄で数百MBになるので、最初は外しておく
+            bulk_tfs: [false, false, false, true, true, true, true, true, true, true, true],
+            bulk: None,
+            bulk_next: 0.0,
+            bulk_extra: String::new(),
+            list_paste: None,
+            bt_sel: 0,
+            scr_sort: (2, true),
+            scr_filter: 0,
+            scr_all: false,
+            scr_cache: HashMap::new(),
+            s,
+            panes,
+            tool: Tool::Cursor,
+            pending: Vec::new(),
+            selected: None,
+            compiled: HashMap::new(),
+            cross: None,
+            sym_input: String::new(),
+            watch_input: String::new(),
+            show_inds: false,
+            ind_filter: String::new(),
+            ind_settings: None,
+            show_scripts: false,
+            script_sel: 0,
+            show_settings: false,
+            toasts: Vec::new(),
+            theme_applied: None,
+        };
+        app.set_layout(app.s.layout);
+        app
+    }
+
+    fn active(&mut self) -> &mut Pane {
+        let k = self.s.active.min(self.panes.len() - 1);
+        &mut self.panes[k]
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.toasts.push((msg.into(), -1.0));
+    }
+
+    /// リストに銘柄を足す。MT5 の銘柄は、その場で過去の足まで一括取り寄せに入れる
+    fn add_to_list(&mut self, sel: usize, syms: Vec<String>) {
+        let sel = sel.min(self.s.lists.len() - 1);
+        let mut added: Vec<String> = Vec::new();
+        for sym in syms.into_iter().filter(|s| !s.is_empty()) {
+            if !self.s.lists[sel].symbols.contains(&sym) && !added.contains(&sym) {
+                added.push(sym);
+            }
+        }
+        if added.is_empty() {
+            return;
+        }
+        self.s.lists[sel].symbols.extend(added.iter().cloned());
+        let mt5: Vec<&str> = added.iter().filter(|s| data::source(s) == "MT5").map(|s| data::code(s)).collect();
+        self.bulk_add(&mt5);
+        let name = self.s.lists[sel].name.clone();
+        self.toast(if mt5.is_empty() {
+            format!("{name} {} {} {}", t("に", "+"), added.len(), t("銘柄を追加しました", "symbols added"))
+        } else {
+            format!("{name} {} {} {}{}{} {}", t("に", "+"), added.len(), t("銘柄を追加。MT5 の", "symbols. Downloading history of"), mt5.len(), t("銘柄は過去の足を取り寄せます", " MT5 symbols"), t("(進み具合はツールバーの MT5)", "(see MT5 in the toolbar)"))
+        });
+    }
+
+    /// MT5 の銘柄を一括取り寄せに足す(過去の足まで全部)
+    fn bulk_add(&mut self, mt5: &[&str]) {
+        if mt5.is_empty() {
+            return;
+        }
+        // 細かい足(1・3・5分)は「過去まで全部取る」設定のときだけ
+        let fine = self.bulk.as_ref().is_some_and(|b| b["fine_full"] == true);
+        let tfs = if fine { "M1,M3,M5,M15,M30,H1,H2,H4,D1,W1,MN1" } else { "M15,M30,H1,H2,H4,D1,W1,MN1" };
+        self.net.mt5_bulk(self.hub.mt5_url(&format!("bulk?tfs={tfs}&add=1")), &self.s.sync_key, Some(mt5.join("\n")));
+        self.bulk_next = 0.0;
+    }
+
+    /// リストの MT5 銘柄を、まとめて取り寄せる。大きいリストは2回押してから
+    fn download_list(&mut self, k: usize, now: f64) {
+        let Some(l) = self.s.lists.get(k) else { return };
+        let (name, syms) = (l.name.clone(), l.symbols.clone());
+        self.download_syms(&name, &syms, now);
+    }
+
+    /// 指定した銘柄の過去の足を、まとめて取り寄せる。MT5 の銘柄が200を超えるときは2回押してから
+    fn download_syms(&mut self, name: &str, syms: &[String], now: f64) {
+        let mt5: Vec<String> = syms.iter().filter(|s| data::source(s) == "MT5").map(|s| data::code(s).to_string()).collect();
+        let others = syms.len() - mt5.len();
+        let k = hash_str(&mt5.join(","));
+        if mt5.is_empty() {
+            self.toast(format!("{name}: {}", t("MT5 の銘柄がありません(Yahoo・Binance の銘柄は、チャートを開いたときに取ります)", "no MT5 symbols (Yahoo/Binance load when opened)")));
+            return;
+        }
+        // MT5 は銘柄ごとに1分足の全履歴を業者から取るので、1銘柄あたり百数十MBになる
+        let gb = mt5.len() as f64 * 0.15;
+        if mt5.len() > 200 && self.dl_confirm.is_none_or(|(j, at)| j != k || now - at > 10.0) {
+            self.dl_confirm = Some((k, now));
+            self.toast(format!(
+                "{name}: MT5 {} {} {gb:.0} GB{}",
+                mt5.len(),
+                t("銘柄。MT5 の履歴がおよそ", "symbols, about"),
+                t(" 増えます。始めるなら、10秒以内にもう一度押してください", " of MT5 history. Press again within 10 s to start")
+            ));
+            return;
+        }
+        self.dl_confirm = None;
+        let refs: Vec<&str> = mt5.iter().map(|s| s.as_str()).collect();
+        self.bulk_add(&refs);
+        let tail = if others > 0 { format!("{}{others}{}", t("(ほかの ", " ("), t(" 銘柄は Yahoo・Binance なので、開いたときに取ります)", " Yahoo/Binance symbols load when opened)")) } else { String::new() };
+        self.toast(format!("{name}: MT5 {} {}{tail}", mt5.len(), t("銘柄を取り寄せに入れました。進み具合はツールバーの MT5", "symbols queued. See MT5 in the toolbar")));
+    }
+
+    /// カンマ・空白・改行で区切った銘柄を、1つずつ決める
+    fn pick_many(&self, input: &str) -> Vec<String> {
+        input.split([',', ' ', '、', '，', '\n', '\t', ';']).map(str::trim).filter(|w| !w.is_empty()).map(|w| self.pick_source(w)).filter(|s| !s.is_empty()).collect()
+    }
+
+    /// 入力された文字から銘柄を決める。MT5 に同じ名前があれば MT5 を優先する
+    fn pick_source(&self, input: &str) -> String {
+        let typed = input.trim();
+        let in_mt5 = (self.s.mt5_pref && !typed.contains(':')).then(|| self.mt5_syms.iter().find(|s| s[0].eq_ignore_ascii_case(typed)).map(|s| format!("MT5:{}", s[0]))).flatten();
+        if let Some(m) = in_mt5 {
+            m
+        } else if typed.contains(':') && ["BINANCE", "YAHOO", "CSV", "MT5"].contains(&data::source(typed)) {
+            typed.to_string()
+        } else {
+            data::resolve(typed)
+        }
+    }
+
+    /// 入力中の文字に合う銘柄の候補。(名前, 説明, 銘柄)
+    fn suggest(&self, q: &str) -> Vec<(String, String, String)> {
+        let q = q.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let ql = q.trim_start_matches("MT5:").trim_start_matches("mt5:").to_lowercase();
+        let (mut head, mut rest): (Vec<&[String; 3]>, Vec<&[String; 3]>) = (Vec::new(), Vec::new());
+        for s in &self.mt5_syms {
+            let n = s[0].to_lowercase();
+            if n.starts_with(&ql) {
+                head.push(s);
+            } else if rest.len() < 30 && ql.len() >= 2 && (n.contains(&ql) || s[1].to_lowercase().contains(&ql)) {
+                rest.push(s);
+            }
+        }
+        // 名前が短いもの(= 入力にいちばん近いもの)から
+        head.sort_by_key(|s| s[0].len());
+        let mut out: Vec<(String, String, String)> = head
+            .into_iter()
+            .chain(rest)
+            .take(9)
+            .map(|s| {
+                let group = s[2].split('\\').next().unwrap_or("");
+                (s[0].clone(), format!("{}  · MT5 {}", s[1], group), format!("MT5:{}", s[0]))
+            })
+            .collect();
+        // MT5 以外(Yahoo / Binance)で取る場合
+        let other = if q.contains(':') && data::source(q) != "MT5" { q.to_string() } else { data::resolve(q) };
+        if !other.is_empty() && !out.iter().any(|o| o.2 == other) {
+            let src = match data::source(&other) {
+                "BINANCE" => "Binance",
+                "CSV" => "CSV",
+                _ => "Yahoo Finance",
+            };
+            let row = (data::display(&other).to_string(), src.to_string(), other);
+            if out.is_empty() {
+                out.push(row);
+            } else {
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    /// 前の画面で候補の窓の上にポインタがあるか
+    fn pop_over(&self, key: &'static str, ctx: &egui::Context) -> bool {
+        self.pop_rects.get(key).zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p))
+    }
+
+    /// 入力欄の下に候補を出す。選ばれた銘柄を返す
+    fn sym_popup(&mut self, ui: &Ui, edit: &egui::Response, key: &'static str, q: &str, th: &Theme) -> Option<String> {
+        let over = self.pop_over(key, ui.ctx());
+        let items = if edit.has_focus() || over { self.suggest(q) } else { Vec::new() };
+        if items.is_empty() {
+            self.pop_rects.remove(key);
+            return None;
+        }
+        let mut pick = None;
+        // 画面の右端からはみ出さないように置く
+        const W: f32 = 340.0;
+        let screen = ui.ctx().content_rect();
+        let x = edit.rect.left().min(screen.right() - W - 18.0).max(screen.left() + 4.0);
+        let area = egui::Area::new(egui::Id::unique(("sym_pop", key))).order(egui::Order::Foreground).fixed_pos(pos2(x, edit.rect.bottom() + 2.0)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(W);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (name, desc, sym) in &items {
+                    // 1行に「名前」と「説明」を並べる。長い説明は枠で切る
+                    let (rect, r) = ui.allocate_exact_size(vec2(W, 22.0), Sense::click());
+                    let p = ui.painter_at(rect);
+                    if r.hovered() {
+                        p.rect_filled(rect, 2.0, th.raised);
+                    }
+                    p.text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, name, egui::FontId::monospace(12.5), th.text);
+                    p.text(pos2(rect.left() + 104.0, rect.center().y), Align2::LEFT_CENTER, desc, egui::FontId::proportional(11.0), th.dim);
+                    if r.clicked() {
+                        pick = Some(sym.clone());
+                    }
+                }
+                if self.mt5_syms.is_empty() {
+                    ui.label(egui::RichText::new(t("MT5 とつながると、MT5 の全銘柄から探せます", "Connect MT5 to search all of its symbols")).color(th.dim).size(10.5));
+                }
+            });
+        });
+        self.pop_rects.insert(key, area.response.rect);
+        if pick.is_some() {
+            self.pop_rects.remove(key);
+        }
+        pick
+    }
+
+    /// Yahoo / Binance から取っている銘柄のうち、MT5 に同じ名前があるもの。(いま, MT5)
+    fn mt5_convertible(&self) -> Vec<(String, String)> {
+        let mut seen: Vec<String> = Vec::new();
+        let all = self.s.lists.iter().flat_map(|l| l.symbols.iter()).chain(self.panes.iter().map(|p| &p.cfg.symbol)).chain(self.panes.iter().flat_map(|p| p.cfg.compare.iter()));
+        let mut out = Vec::new();
+        for s in all {
+            if seen.contains(s) || !matches!(data::source(s), "YAHOO" | "BINANCE") {
+                continue;
+            }
+            seen.push(s.clone());
+            let name = data::display(s);
+            if let Some(m) = self.mt5_syms.iter().find(|m| m[0].eq_ignore_ascii_case(name)) {
+                out.push((s.clone(), format!("MT5:{}", m[0])));
+            }
+        }
+        out
+    }
+
+    /// 銘柄を MT5 のものに置き換える(リスト・画面・比較・描画・アラート)
+    fn mt5_convert(&mut self, conv: &[(String, String)]) {
+        for (from, to) in conv {
+            for l in &mut self.s.lists {
+                if l.symbols.contains(to) {
+                    l.symbols.retain(|s| s != from);
+                } else {
+                    for s in l.symbols.iter_mut().filter(|s| *s == from) {
+                        *s = to.clone();
+                    }
+                }
+            }
+            for p in &mut self.panes {
+                if p.cfg.symbol == *from {
+                    p.cfg.symbol = to.clone();
+                    p.reset_view();
+                }
+                for c in p.cfg.compare.iter_mut().filter(|c| *c == from) {
+                    *c = to.clone();
+                }
+            }
+            if let Some(d) = self.s.drawings.remove(from) {
+                self.s.drawings.entry(to.clone()).or_default().extend(d);
+            }
+            for a in self.s.alerts.iter_mut().filter(|a| a.symbol == *from) {
+                a.symbol = to.clone();
+            }
+        }
+    }
+
+    /// リストに入っている MT5 の銘柄を、画面で使っている時間足で取り寄せておくよう頼む
+    fn mt5_warm_tick(&mut self, now: f64) {
+        if now < self.warm_next {
+            return;
+        }
+        self.warm_next = now + 20.0;
+        // 何千銘柄のリストもあるので、先読みはリストで見えている行と比較表示の銘柄だけ
+        let mut seen = std::collections::HashSet::new();
+        let syms: Vec<String> = self
+            .watch_vis
+            .iter()
+            .chain(self.panes.iter().flat_map(|p| p.cfg.compare.iter()))
+            .filter(|s| data::source(s) == "MT5" && seen.insert(s.as_str()))
+            .take(100)
+            .cloned()
+            .collect();
+        let mut tfs: Vec<Tf> = Vec::new();
+        for p in &self.panes {
+            if !tfs.contains(&p.cfg.tf) {
+                tfs.push(p.cfg.tf);
+            }
+        }
+        if !syms.is_empty() {
+            self.hub.mt5_warm(&syms, &tfs);
+        }
+    }
+
+    fn uid(&mut self) -> u64 {
+        self.s.next_uid += 1;
+        self.s.next_uid
+    }
+
+    fn set_symbol(&mut self, input: &str) {
+        let sym = self.pick_source(input);
+        if sym.is_empty() {
+            return;
+        }
+        let all = self.s.sync_symbol;
+        let act = self.s.active;
+        for (i, p) in self.panes.iter_mut().enumerate() {
+            if all || i == act {
+                p.cfg.symbol = sym.clone();
+                p.reset_view();
+            }
+        }
+        self.pending.clear();
+        self.selected = None;
+    }
+
+    fn set_tf(&mut self, tf: Tf) {
+        let all = self.s.sync_tf;
+        let act = self.s.active;
+        for (i, p) in self.panes.iter_mut().enumerate() {
+            if all || i == act {
+                p.cfg.tf = tf;
+                p.reset_view();
+            }
+        }
+    }
+
+    fn watch(&self) -> &[String] {
+        let k = self.s.list_sel.min(self.s.lists.len().saturating_sub(1));
+        self.s.lists.get(k).map(|l| &l.symbols[..]).unwrap_or(&[])
+    }
+
+    fn set_layout(&mut self, k: usize) {
+        self.s.layout = k;
+        let want = LAYOUTS[k].0 * LAYOUTS[k].1;
+        // 増やす画面は、同じ銘柄・同じ指標で、1段上の時間足にする(1h → 4h → 1D → 1W …)
+        const LADDER: [Tf; 8] = [Tf::M1, Tf::M5, Tf::M15, Tf::H1, Tf::H4, Tf::D1, Tf::W1, Tf::Mo1];
+        while self.panes.len() < want {
+            let mut cfg = self.panes.last().map(|p| p.cfg.clone()).unwrap_or_else(|| self.active().cfg.clone());
+            if !self.s.sync_tf {
+                cfg.tf = LADDER.iter().copied().find(|t| t.ms() > cfg.tf.ms()).unwrap_or(cfg.tf);
+            }
+            for i in &mut cfg.inds {
+                self.s.next_uid += 1;
+                i.uid = self.s.next_uid;
+            }
+            self.panes.push(Pane::new(cfg));
+        }
+        self.panes.truncate(want);
+        self.s.active = self.s.active.min(want - 1);
+    }
+
+    fn add_ind(&mut self, kind: IndKind) {
+        let params = match &kind {
+            IndKind::Builtin(id) => indicators::find(id).map(indicators::defaults).unwrap_or_default(),
+            IndKind::Script(_) => Vec::new(),
+        };
+        // 売買の決まりを置いたら、成績の窓も開く
+        if let IndKind::Script(name) = &kind {
+            if self.s.scripts.iter().any(|d| d.name == *name && d.src.contains("strategy(")) {
+                self.show_bt = true;
+            }
+        }
+        let uid = self.uid();
+        let ind = IndCfg::new(uid, kind, params);
+        if self.s.add_global && self.panes.len() > 1 {
+            self.s.global_inds.push(ind);
+        } else {
+            self.active().cfg.inds.push(ind);
+        }
+    }
+
+    // ───────────── 同期 ─────────────
+    /// ほかの端末と共有する中身(端末ごとの項目は除く)
+    fn shared_doc(&mut self) -> Value {
+        self.s.panes = self.panes.iter().map(|p| p.cfg.clone()).collect();
+        let mut v = serde_json::to_value(&self.s).unwrap_or(Value::Null);
+        if let Some(o) = v.as_object_mut() {
+            for k in LOCAL_KEYS {
+                o.remove(k);
+            }
+        }
+        v
+    }
+
+    fn apply_shared(&mut self, mut data: Value) -> bool {
+        let local = serde_json::to_value(&self.s).unwrap_or(Value::Null);
+        if let (Some(o), Some(l)) = (data.as_object_mut(), local.as_object()) {
+            for k in LOCAL_KEYS {
+                if let Some(x) = l.get(k) {
+                    o.insert(k.to_string(), x.clone());
+                }
+            }
+        }
+        match serde_json::from_value::<Saved>(data) {
+            Ok(mut ns) if !ns.panes.is_empty() && !ns.lists.is_empty() => {
+                ns.layout = ns.layout.min(LAYOUTS.len() - 1);
+                ns.next_uid = ns.next_uid.max(self.s.next_uid);
+                self.panes = ns.panes.iter().cloned().map(Pane::new).collect();
+                self.s = ns;
+                self.set_layout(self.s.layout);
+                self.selected = None;
+                self.pending.clear();
+                self.ind_settings = None;
+                self.theme_applied = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn sync_pull(&mut self, manual: bool) {
+        self.sync_busy = true;
+        self.sync_manual = manual;
+        self.net.pull(&self.s.sync_url, &self.s.sync_key);
+    }
+
+    fn sync_push(&mut self) {
+        let doc = self.shared_doc();
+        self.sync_pending = hash_str(&doc.to_string());
+        self.sync_busy = true;
+        // 端末の時計がずれていても、必ず前の版より新しい番号にする
+        let at = crate::now_ms().max(self.s.sync_rev + 1);
+        self.net.push(&self.s.sync_url, &self.s.sync_key, at, doc);
+    }
+
+    fn net_tick(&mut self, now: f64) {
+        while let Ok(msg) = self.net.rx.try_recv() {
+            match msg {
+                NetMsg::Pulled(res) => {
+                    self.sync_busy = false;
+                    let manual = std::mem::take(&mut self.sync_manual);
+                    match res {
+                        Ok(Some(env)) => {
+                            self.sync_pulled = true;
+                            let at = env["saved_at"].as_i64().unwrap_or(0);
+                            if manual || at > self.s.sync_rev {
+                                if self.apply_shared(env["data"].clone()) {
+                                    self.s.sync_rev = at;
+                                    let doc = self.shared_doc();
+                                    self.s.sync_hash = hash_str(&doc.to_string());
+                                    self.sync_status = format!("{} {}", t("受け取りました", "Pulled"), sumi_core::timefmt::fmt_full(at, self.s.tz_min));
+                                } else {
+                                    self.sync_status = t("サーバーのデータを読めませんでした", "Could not read the server data").into();
+                                }
+                            } else if manual {
+                                self.sync_status = t("すでに最新です", "Already up to date").into();
+                            }
+                        }
+                        Ok(None) => {
+                            self.sync_pulled = true;
+                            self.s.sync_hash = 0;
+                            if manual {
+                                self.sync_status = t("サーバーにはまだ何も保存されていません", "Nothing saved on the server yet").into();
+                            }
+                        }
+                        Err(e) => {
+                            self.sync_status = format!("{}: {e}", t("受け取れません", "Pull failed"));
+                            self.sync_next = now + 20.0;
+                        }
+                    }
+                }
+                NetMsg::Pushed(res) => {
+                    self.sync_busy = false;
+                    match res {
+                        Ok(at) => {
+                            self.s.sync_rev = at;
+                            self.s.sync_hash = self.sync_pending;
+                            self.sync_pulled = true;
+                            self.sync_status = format!("{} {}", t("送りました", "Pushed"), sumi_core::timefmt::fmt_full(at, self.s.tz_min));
+                        }
+                        Err(e) => {
+                            self.sync_status = format!("{}: {e}", t("送れません", "Push failed"));
+                            self.sync_next = now + 20.0;
+                        }
+                    }
+                }
+                NetMsg::Mt5(res) => match res {
+                    Ok(v) => {
+                        self.mt5_err = None;
+                        self.mt5_ea = v["ea"] == true;
+                        let list: Vec<[String; 3]> = v["symbols"].as_array().map(|a| a.iter().map(|r| [0, 1, 2].map(|k| r[k].as_str().unwrap_or("").to_string())).filter(|r| !r[0].is_empty()).collect()).unwrap_or_default();
+                        // MT5 を閉じているあいだは、前に受け取った一覧を残す
+                        if !list.is_empty() || self.mt5_syms.is_empty() {
+                            self.mt5_syms = list;
+                        }
+                    }
+                    Err(e) => {
+                        self.mt5_ea = false;
+                        self.mt5_err = Some(e);
+                    }
+                },
+                NetMsg::Bulk(res) => {
+                    if let Ok(v) = res {
+                        self.bulk = Some(v);
+                    }
+                }
+                NetMsg::Ai(res) => {
+                    self.ai_busy = false;
+                    match res {
+                        Ok(v) if v["content"].as_array().is_some_and(|a| !a.is_empty()) => {
+                            self.ai_view.push((false, net::reply_text(&v)));
+                            self.ai_msgs.push(json!({ "role": "assistant", "content": v["content"] }));
+                        }
+                        other => {
+                            // 送った質問を取り下げて、入力欄に戻す
+                            self.ai_msgs.pop();
+                            if let Some((_, q)) = self.ai_view.pop() {
+                                self.ai_input = q;
+                            }
+                            self.ai_err = Some(match other {
+                                Ok(v) => net::reply_text(&v),
+                                Err(e) => e,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // 自動同期: 変えたら送り、ほかの端末の変更は20秒ごとに見に行く
+        if self.s.sync_manual_only || self.sync_busy || now < self.sync_next {
+            return;
+        }
+        self.sync_next = now + 4.0;
+        if !self.sync_pulled {
+            self.sync_pull(false);
+            return;
+        }
+        let doc = self.shared_doc();
+        if hash_str(&doc.to_string()) != self.s.sync_hash {
+            self.sync_push();
+        } else if now >= self.sync_poll {
+            self.sync_poll = now + 20.0;
+            self.sync_pull(false);
+        }
+    }
+
+    // ───────────── AI ─────────────
+    /// 今見ているチャートを、AIに渡す文章にする(直近120本と指標の最新値)
+    fn ai_context(&mut self) -> String {
+        let tz = self.s.tz_min;
+        let globals = self.s.global_inds.clone();
+        let p = self.active();
+        let key = (p.cfg.symbol.clone(), p.cfg.tf);
+        let mut out = format!("symbol: {}\ntimeframe: {}\ntimes: UTC{:+}\n", data::display(&key.0), key.1.label(), tz as f64 / 60.0);
+        let mut ind_lines = String::new();
+        let p = self.active();
+        for ind in globals.iter().chain(p.cfg.inds.iter()).filter(|i| i.visible) {
+            let Some(c) = p.cache.get(&ind.uid).filter(|c| c.err.is_none()) else { continue };
+            let vals: Vec<String> = c.out.plots.iter().filter(|pl| matches!(pl.kind, sumi_core::PlotKind::Line | sumi_core::PlotKind::Histogram | sumi_core::PlotKind::Dots)).take(6).map(|pl| {
+                let last: Vec<String> = pl.values.iter().rev().take(3).rev().map(|v| fmt_compact(*v)).collect();
+                format!("{}=[{}]", if pl.name.is_empty() { "value" } else { &pl.name }, last.join(", "))
+            }).collect();
+            ind_lines.push_str(&format!("- {}: {}\n", c.name, vals.join("  ")));
+        }
+        let bars = self.hub.feeds.get(&key).map(|f| &f.bars[..]).unwrap_or(&[]);
+        out.push_str(&format!("bars: last {} of {} loaded (oldest first)\ntime,open,high,low,close,volume\n", bars.len().min(120), bars.len()));
+        for b in &bars[bars.len().saturating_sub(120)..] {
+            out.push_str(&format!("{},{},{},{},{},{}\n", sumi_core::timefmt::fmt_full(b.t, tz), b.o, b.h, b.l, b.c, b.v));
+        }
+        if !ind_lines.is_empty() {
+            out.push_str("indicators on the chart (last 3 values, oldest first):\n");
+            out.push_str(&ind_lines);
+        }
+        out
+    }
+
+    fn ai_system(&self) -> String {
+        format!(
+            "You are the assistant built into Sumi Chart, a charting app for crypto, FX and stocks. The user is looking at a price chart and may attach its recent bars and indicator readings inside <chart_data> tags. Help them read it: describe the trend, notable levels, and what the indicators show, and explain concepts when asked. Ground every statement about the chart in the attached data, and say so plainly when the data is not enough to tell. You are not a financial adviser, so do not tell the user to buy, sell or size a position; describe scenarios and what would confirm or invalidate each instead. Reply in {lang}. Keep answers compact and use plain text without markdown tables, because the app shows your reply as plain text.\n\nWhen the user asks for a custom indicator, write it in Sumi Script (a subset of Pine Script) in one fenced code block so the app can save it. Supported: indicator(name, overlay=true|false); input.int / input.float / input.bool(default, title); the series open, high, low, close, volume, hl2, hlc3, ohlc4; history access like close[1]; var and := for state; if / else and for loops with indentation; the ternary operator; tuple assignment; ta.sma ema rma wma vwma hma stdev variance highest lowest sum change mom roc rsi atr tr macd bb stoch cci mfi obv vwap linreg supertrend dmi crossover crossunder cross barssince valuewhen rising falling; math.abs max min pow sqrt log exp round floor ceil; nz, na; plot(series, title, color=, linewidth=), hline(level), fill(plot1, plot2, color=), bgcolor(color), plotshape(condition, title, location=location.abovebar|location.belowbar, color=); color.red and similar, color.new(color, transparency). For a trading rule to backtest, start with strategy(name, overlay=true, initial_capital=, default_qty_type=strategy.percent_of_equity|strategy.fixed|strategy.cash, default_qty_value=, commission_value=percent) instead of indicator(), and use strategy.entry(id, strategy.long|strategy.short), strategy.close(id), strategy.close_all(), strategy.exit(id, from_entry, limit=, stop=), strategy.position_size, strategy.position_avg_price; market orders fill at the next bar's open and there is no pyramiding. Not supported: limit or stop entries, request.security, arrays, labels, tables.\n\nExample:\n{example}",
+            lang = t("Japanese", "English"),
+            example = EXAMPLES[3].1,
+        )
+    }
+
+    fn ai_send(&mut self) {
+        let q = self.ai_input.trim().to_string();
+        if q.is_empty() || self.ai_busy || self.s.ai_key.trim().is_empty() {
+            return;
+        }
+        let text = if self.ai_attach { format!("{q}\n\n<chart_data>\n{}</chart_data>", self.ai_context()) } else { q.clone() };
+        self.ai_msgs.push(json!({ "role": "user", "content": text }));
+        self.ai_view.push((true, q));
+        self.ai_input.clear();
+        self.ai_err = None;
+        self.ai_busy = true;
+        let sys = self.ai_system();
+        self.net.ask(&self.s.ai_key, &self.s.ai_model, &sys, &self.ai_msgs);
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in files {
+            let name = f.path().file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "data".to_string());
+            #[cfg(not(target_arch = "wasm32"))]
+            match f.bytes() {
+                Ok(bytes) => self.open_csv(&name, &bytes),
+                Err(e) => self.toast(format!("{name}: {e}")),
+            }
+            // ブラウザでは中身を後から受け取る
+            #[cfg(target_arch = "wasm32")]
+            {
+                let tx = self.csv_tx.clone();
+                let ctx = ctx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(bytes) = f.bytes_async().await {
+                        let _ = tx.send((name, bytes));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        }
+        while let Ok((name, bytes)) = self.csv_rx.try_recv() {
+            self.open_csv(&name, &bytes);
+        }
+    }
+
+    fn export_csv(&mut self, ctx: &egui::Context) {
+        let tz = self.s.tz_min;
+        let p = self.active();
+        let key = (p.cfg.symbol.clone(), p.cfg.tf);
+        let Some(bars) = self.hub.feeds.get(&key).map(|f| &f.bars).filter(|b| !b.is_empty()) else { return };
+        let mut out = String::from("time,open,high,low,close,volume\n");
+        for b in bars.iter() {
+            out.push_str(&format!("{},{},{},{},{},{}\n", sumi_core::timefmt::fmt_full(b.t, tz), b.o, b.h, b.l, b.c, b.v));
+        }
+        let n = bars.len();
+        #[cfg(target_arch = "wasm32")]
+        {
+            ctx.copy_text(out);
+            self.toast(format!("{n} {}", t("本をクリップボードにコピーしました(表計算ソフトに貼り付けられます)", "bars copied to the clipboard")));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            let name: String = format!("{}_{}.csv", data::display(&key.0), key.1.label()).chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' }).collect();
+            let dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::PathBuf::from(h).join("Downloads")).filter(|d| d.is_dir()).unwrap_or_else(|| std::path::PathBuf::from("."));
+            let path = dir.join(name);
+            match std::fs::write(&path, out) {
+                Ok(()) => self.toast(format!("{n} {} {}", t("本を書き出しました:", "bars exported to"), path.display())),
+                Err(e) => self.toast(format!("{}: {e}", t("書き出せません", "Export failed"))),
+            }
+        }
+    }
+
+    // ───────────── 元に戻す ─────────────
+    fn snapshot(&self) -> String {
+        let cfgs: Vec<&PaneCfg> = self.panes.iter().map(|p| &p.cfg).collect();
+        serde_json::to_string(&(&self.s.drawings, cfgs, &self.s.global_inds, self.s.layout)).unwrap_or_default()
+    }
+
+    fn restore(&mut self, snap: &str) {
+        let Ok((dr, cfgs, gl, layout)) = serde_json::from_str::<(HashMap<String, Vec<Drawing>>, Vec<PaneCfg>, Vec<IndCfg>, usize)>(snap) else { return };
+        self.s.drawings = dr;
+        self.s.global_inds = gl;
+        if cfgs.len() == self.panes.len() {
+            for (p, c) in self.panes.iter_mut().zip(cfgs) {
+                if p.cfg.symbol != c.symbol || p.cfg.tf != c.tf {
+                    p.reset_view();
+                }
+                p.cfg = c;
+            }
+        } else if !cfgs.is_empty() {
+            self.panes = cfgs.into_iter().map(Pane::new).collect();
+        }
+        self.set_layout(layout.min(LAYOUTS.len() - 1));
+        self.selected = None;
+        self.pending.clear();
+        self.ind_settings = None;
+    }
+
+    /// 変わっていたら控えを1つ積む
+    fn snap_commit(&mut self) {
+        let s = self.snapshot();
+        if self.snap_cur.is_empty() {
+            self.snap_cur = s;
+        } else if s != self.snap_cur {
+            self.undo.push(std::mem::replace(&mut self.snap_cur, s));
+            if self.undo.len() > 80 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    fn step_history(&mut self, redo: bool) {
+        if !redo {
+            self.snap_commit();
+        }
+        let Some(s) = (if redo { self.redo.pop() } else { self.undo.pop() }) else { return };
+        let cur = std::mem::take(&mut self.snap_cur);
+        if redo { self.undo.push(cur) } else { self.redo.push(cur) }
+        self.restore(&s);
+        // 戻した直後の状態を基準にする(並び順の違いで「変わった」と見なさないように)
+        self.snap_cur = self.snapshot();
+    }
+
+    fn undo_tick(&mut self, ctx: &egui::Context, now: f64) {
+        if now >= self.snap_next && !ctx.input(|i| i.pointer.any_down()) {
+            self.snap_next = now + 0.3;
+            self.snap_commit();
+        }
+        if !ctx.egui_wants_keyboard_input() {
+            let (z, y, shift) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::Z), i.modifiers.command && i.key_pressed(egui::Key::Y), i.modifiers.shift));
+            if z || y {
+                self.step_history(y || shift);
+            }
+        }
+    }
+
+    /// ドロップされたファイル。指標スクリプトらしければスクリプトとして、そうでなければ足データとして開く
+    fn open_csv(&mut self, name: &str, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        if text.contains("indicator(") || text.contains("study(") || text.contains("strategy(") {
+            let mut nm = name.to_string();
+            let mut k = 2;
+            while self.s.scripts.iter().any(|d| d.name == nm) {
+                nm = format!("{name} {k}");
+                k += 1;
+            }
+            self.s.scripts.push(ScriptDoc { name: nm.clone(), src: text.to_string() });
+            self.script_sel = self.s.scripts.len() - 1;
+            self.show_scripts = true;
+            self.toast(format!("{nm}: {}", t("スクリプトとして取り込みました", "imported as a script")));
+            return;
+        }
+        let bars = sumi_core::parse_csv(&text);
+        if bars.len() < 2 {
+            self.toast(format!("{name}: {}", t("足データとして読めませんでした(日時,始値,高値,安値,終値[,出来高])", "could not read as OHLC data")));
+            return;
+        }
+        let n = bars.len();
+        let sym = self.hub.add_csv(name, bars);
+        self.set_symbol(&sym);
+        self.toast(format!("{name}: {n} {}", t("本を読み込みました", "bars loaded")));
+    }
+
+    fn check_alerts(&mut self, now: f64, now_ms: i64, ctx: &egui::Context) {
+        let mut fired = Vec::new();
+        for a in self.s.alerts.iter_mut().filter(|a| a.active) {
+            let tf = self.panes.iter().find(|p| p.cfg.symbol == a.symbol).map(|p| p.cfg.tf).unwrap_or(Tf::M1);
+            let key = (a.symbol.clone(), tf);
+            self.hub.ensure(&key, now);
+            let Some(price) = self.hub.feeds.get(&key).and_then(|f| f.bars.last()).map(|b| b.c) else { continue };
+            let hit = match a.cond {
+                AlertCond::Above => price >= a.price,
+                AlertCond::Below => price <= a.price,
+                AlertCond::Cross => a.last.is_some_and(|l| (l - a.price) * (price - a.price) <= 0.0 && l != price),
+            };
+            a.last = Some(price);
+            if hit {
+                a.active = false;
+                a.fired_at = Some(now_ms);
+                if self.s.alert_webhook.trim().starts_with("http") {
+                    self.net.hook(&self.s.alert_webhook, json!({ "symbol": data::display(&a.symbol), "alert_price": a.price, "price": price, "time": now_ms, "text": format!("{} alert {} (now {})", data::display(&a.symbol), fmt_price(a.price), fmt_price(price)) }));
+                }
+                fired.push(format!("{}  {} {}  ({} {})", data::display(&a.symbol), t("アラート", "alert"), fmt_price(a.price), t("現在", "now"), fmt_price(price)));
+            }
+        }
+        if !fired.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        for m in fired {
+            self.toast(m);
+        }
+    }
+
+    // ───────────── 上のバー ─────────────
+    fn toolbar(&mut self, ui: &mut Ui, th: &Theme) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // 題字
+            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            ui.painter().rect_filled(r.shrink(1.0), 2.0, th.up);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t("墨", "S"), egui::FontId::proportional(13.0), Color32::WHITE);
+            ui.add_space(4.0);
+
+            let cur = data::display(&self.active().cfg.symbol).to_string();
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.sym_input).desired_width(118.0).hint_text(t("銘柄  例: 7203 / USDJPY", "Symbol")));
+            let over = self.pop_over("sym", ui.ctx());
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let v = self.sym_input.clone();
+                self.set_symbol(&v);
+            } else if !edit.has_focus() && !over {
+                self.sym_input = cur.clone();
+            }
+            let q = if self.sym_input != cur { self.sym_input.clone() } else { String::new() };
+            if let Some(sym) = self.sym_popup(ui, &edit, "sym", &q, th) {
+                self.set_symbol(&sym);
+                self.sym_input = data::display(&sym).to_string();
+                ui.memory_mut(|m| m.surrender_focus(edit.id));
+            }
+            edit.on_hover_text(t("暗号資産: BTCUSDT / 日本株: 7203 / 米国株: AAPL / FX: USDJPY / 指数: 日経, SP500", "Crypto: BTCUSDT · JP stocks: 7203 · US: AAPL · FX: USDJPY"));
+            ui.separator();
+
+            let cur_tf = self.active().cfg.tf;
+            for tf in Tf::QUICK {
+                if ui.selectable_label(cur_tf == tf, tf.label()).clicked() {
+                    self.set_tf(tf);
+                }
+            }
+            ui.menu_button(if Tf::QUICK.contains(&cur_tf) { "…" } else { cur_tf.label() }, |ui| {
+                for tf in Tf::ALL {
+                    if ui.selectable_label(cur_tf == tf, tf.label()).clicked() {
+                        self.set_tf(tf);
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+
+            let kind = self.active().cfg.kind;
+            ui.menu_button(kind.name(), |ui| {
+                for k in ChartKind::ALL {
+                    if ui.selectable_label(kind == k, k.name()).clicked() {
+                        self.active().cfg.kind = k;
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button(t("指標", "Indicators")).clicked() {
+                self.show_inds = !self.show_inds;
+            }
+            if ui.button(t("スクリプト", "Scripts")).clicked() {
+                self.show_scripts = !self.show_scripts;
+            }
+            let n_cmp = self.active().cfg.compare.len();
+            ui.menu_button(if n_cmp > 0 { format!("{} {n_cmp}", t("比較", "Compare")) } else { t("比較", "Compare").to_string() }, |ui| {
+                ui.set_min_width(210.0);
+                ui.set_max_width(240.0);
+                ui.label(egui::RichText::new(t("同じチャートに重ねて比べる銘柄", "Symbols to overlay on this chart")).color(th.dim).size(11.5));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.cmp_input).desired_width(f32::INFINITY).hint_text(t("銘柄を入れて Enter", "Symbol + Enter")));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let sym = data::resolve(&self.cmp_input);
+                    let p = self.active();
+                    if !sym.is_empty() && sym != p.cfg.symbol && !p.cfg.compare.contains(&sym) && p.cfg.compare.len() < 6 {
+                        p.cfg.compare.push(sym);
+                    }
+                    self.cmp_input.clear();
+                }
+                let mut del = None;
+                for (k, c) in self.active().cfg.compare.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").clicked() {
+                            del = Some(k);
+                        }
+                        ui.label(data::display(c));
+                    });
+                }
+                if let Some(k) = del {
+                    self.active().cfg.compare.remove(k);
+                }
+                let cur = self.active().cfg.symbol.clone();
+                let cands: Vec<String> = self.watch().iter().filter(|s| **s != cur && !self.panes[self.s.active.min(self.panes.len() - 1)].cfg.compare.contains(s)).take(8).cloned().collect();
+                if !cands.is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new(t("リストから選ぶ", "From the watchlist")).color(th.dim).size(11.5));
+                    for c in cands {
+                        if ui.button(data::display(&c)).clicked() && self.active().cfg.compare.len() < 6 {
+                            self.active().cfg.compare.push(c);
+                        }
+                    }
+                }
+            });
+            if ui.selectable_label(self.replay.is_some(), t("リプレイ", "Replay")).on_hover_text(t("過去のある時点に戻して、1本ずつ進めて見る", "Go back in time and step forward bar by bar")).clicked() {
+                if self.replay.is_some() {
+                    self.replay = None;
+                } else {
+                    let p = self.active();
+                    let key = (p.cfg.symbol.clone(), p.cfg.tf);
+                    if let Some(bars) = self.hub.feeds.get(&key).map(|f| &f.bars).filter(|b| b.len() > 2) {
+                        let cut = bars[bars.len().saturating_sub(101).max(1)].t;
+                        self.replay = Some(Replay { cut, playing: false, speed: 2.0, next: 0.0 });
+                    }
+                }
+            }
+            ui.menu_button(t("期間", "Range"), |ui| {
+                const D: i64 = 86_400_000;
+                let now = crate::now_ms();
+                let dt = sumi_core::timefmt::to_datetime(now, self.s.tz_min);
+                let ytd = ((dt.month as i64 - 1) * 30 + dt.day as i64 + 2) * D;
+                for (label, span, tf) in [
+                    (t("1日", "1D"), D, Tf::M5),
+                    (t("5日", "5D"), 5 * D, Tf::M15),
+                    (t("1ヶ月", "1M"), 31 * D, Tf::H1),
+                    (t("3ヶ月", "3M"), 92 * D, Tf::H4),
+                    (t("6ヶ月", "6M"), 183 * D, Tf::D1),
+                    (t("年初来", "YTD"), ytd, Tf::D1),
+                    (t("1年", "1Y"), 366 * D, Tf::D1),
+                    (t("5年", "5Y"), 1827 * D, Tf::W1),
+                    (t("すべて", "All"), i64::MAX / 4, Tf::Mo1),
+                ] {
+                    if ui.button(format!("{label}   ({})", tf.label())).clicked() {
+                        self.set_tf(tf);
+                        self.active().want_range = Some(span);
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button(t("書き出し", "Export")).on_hover_text(t("いまのチャートの足データを CSV にします(デスクトップ版はダウンロードフォルダ、ブラウザ版はクリップボード)", "Export this chart's bars as CSV (desktop: Downloads folder, web: clipboard)")).clicked() {
+                self.export_csv(ui.ctx());
+            }
+            for redo in [false, true] {
+                let enabled = if redo { !self.redo.is_empty() } else { !self.undo.is_empty() };
+                let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), if enabled { Sense::click() } else { Sense::hover() });
+                let col = if !enabled { th.dim.gamma_multiply(0.45) } else if resp.hovered() { th.text } else { th.dim };
+                if enabled && resp.hovered() {
+                    ui.painter().rect_filled(r, 2.0, th.raised);
+                }
+                // 曲がった矢印
+                let sx = if redo { -1.0 } else { 1.0 };
+                let c = r.center() + vec2(0.0, 1.0);
+                let arc: Vec<Pos2> = (0..=10).map(|k| {
+                    let a = std::f32::consts::PI * (1.0 + 1.25 * k as f32 / 10.0);
+                    c + vec2(sx * 5.5 * a.cos(), 5.5 * a.sin())
+                }).collect();
+                let tip = arc[0];
+                ui.painter().line(arc, Stroke::new(1.5, col));
+                ui.painter().line_segment([tip, tip + vec2(sx * 4.5, -1.0)], Stroke::new(1.5, col));
+                ui.painter().line_segment([tip, tip + vec2(sx * -1.0, -4.5)], Stroke::new(1.5, col));
+                if resp.clicked() {
+                    self.step_history(redo);
+                }
+                resp.on_hover_text(if redo { t("やり直す (Ctrl/⌘+Shift+Z)", "Redo (Ctrl/⌘+Shift+Z)") } else { t("元に戻す (Ctrl/⌘+Z)", "Undo (Ctrl/⌘+Z)") });
+            }
+            ui.separator();
+            let (c, r) = LAYOUTS[self.s.layout];
+            ui.menu_button(format!("{} {}×{}", t("分割", "Layout"), c, r), |ui| {
+                for (k, (c, r)) in LAYOUTS.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(120.0, 26.0), Sense::click());
+                    if resp.hovered() || k == self.s.layout {
+                        ui.painter().rect_filled(rect, 2.0, th.raised);
+                    }
+                    let g = Rect::from_min_size(rect.left_top() + vec2(6.0, 4.0), vec2(28.0, 18.0));
+                    for i in 0..c * r {
+                        let cell = Rect::from_min_size(g.left_top() + vec2((i % c) as f32 * g.width() / *c as f32, (i / c) as f32 * g.height() / *r as f32), vec2(g.width() / *c as f32, g.height() / *r as f32));
+                        ui.painter().rect_stroke(cell.shrink(0.5), 0.0, Stroke::new(1.0, th.dim), StrokeKind::Inside);
+                    }
+                    ui.painter().text(pos2(g.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, format!("{} {}", c * r, t("画面", "charts")), egui::FontId::proportional(12.5), th.text);
+                    if resp.clicked() {
+                        self.set_layout(k);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.checkbox(&mut self.s.sync_cross, t("十字線を連動", "Sync crosshair"));
+                ui.checkbox(&mut self.s.hide_legend, t("指標の凡例を隠す", "Hide indicator legend"));
+                ui.checkbox(&mut self.s.sync_symbol, t("銘柄を連動", "Sync symbol"));
+                ui.checkbox(&mut self.s.sync_tf, t("時間足を連動", "Sync timeframe"));
+                if self.panes.len() > 1 {
+                    ui.separator();
+                    if ui.button(t("この画面の指標をすべての画面にそろえる", "Copy this chart's indicators to all")).clicked() {
+                        let src = self.active().cfg.inds.clone();
+                        let act = self.s.active;
+                        for i in 0..self.panes.len() {
+                            if i != act {
+                                let mut inds = src.clone();
+                                for ind in &mut inds {
+                                    self.s.next_uid += 1;
+                                    ind.uid = self.s.next_uid;
+                                }
+                                self.panes[i].cfg.inds = inds;
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.button(t("区切りを均等に戻す", "Reset divider positions")).clicked() {
+                        self.s.col_w.clear();
+                        self.s.row_h.clear();
+                        ui.close();
+                    }
+                    ui.label(egui::RichText::new(t("画面右上の点々をつかんで動かすと入れ替え。\n画面の境目は引っぱって幅を変えられます。", "Drag the dots at a chart's top right to swap.\nDrag the borders between charts to resize.")).color(th.dim).size(11.0));
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(t("設定", "Settings")).clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+                if ui.selectable_label(self.show_screener, t("スクリーナー", "Screener")).on_hover_text(t("リストの銘柄を、RSIや移動平均との位置で並べ替え・絞り込み", "Sort and filter list symbols by RSI and moving averages")).clicked() {
+                    self.show_screener = !self.show_screener;
+                }
+                if ui.selectable_label(self.show_mt5, "MT5").on_hover_text(t("MetaTrader 5 の銘柄(FX・株・指数など)とつなぐ", "Connect MetaTrader 5 symbols (FX, stocks, indices…)")).clicked() {
+                    self.show_mt5 = !self.show_mt5;
+                }
+                if ui.selectable_label(self.show_bt, t("検証", "Tester")).on_hover_text(t("売買の決まり(ストラテジー)を過去の値動きで試す", "Backtest a strategy on past bars")).clicked() {
+                    self.show_bt = !self.show_bt;
+                }
+                if ui.selectable_label(self.show_ai, "AI").on_hover_text(t("今のチャートについて Claude に聞く", "Ask Claude about this chart")).clicked() {
+                    self.show_ai = !self.show_ai;
+                }
+                if ui.selectable_label(self.s.show_side, t("リスト", "Watchlist")).clicked() {
+                    self.s.show_side = !self.s.show_side;
+                }
+                if ui.button(if self.s.theme == ThemeKind::Sumi { t("和紙", "Light") } else { t("墨", "Dark") }).clicked() {
+                    self.s.theme = if self.s.theme == ThemeKind::Sumi { ThemeKind::Washi } else { ThemeKind::Sumi };
+                }
+            });
+        });
+    }
+
+    // ───────────── 左の描画ツール ─────────────
+    fn tool_rail(&mut self, ui: &mut Ui, th: &Theme) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add_space(4.0);
+        for tool in Tool::ALL {
+            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+            let on = self.tool == tool;
+            if on {
+                ui.painter().rect_filled(r, 2.0, th.raised);
+                ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0, th.accent));
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 2.0, th.raised.gamma_multiply(0.6));
+            }
+            tool_icon(ui.painter(), r, tool, if on { th.accent } else if resp.hovered() { th.text } else { th.dim });
+            if resp.clicked() {
+                self.tool = tool;
+                self.pending.clear();
+            }
+            resp.on_hover_text(tool.name());
+            if tool == Tool::Cursor {
+                ui.separator();
+            }
+        }
+        ui.separator();
+        let (r, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+        if self.s.magnet {
+            ui.painter().rect_filled(r, 2.0, th.raised);
+        }
+        let col = if self.s.magnet { th.accent } else { th.dim };
+        let c = r.center();
+        let st = Stroke::new(1.6, col);
+        let arc: Vec<Pos2> = (0..=10).map(|k| {
+            let a = std::f32::consts::PI * k as f32 / 10.0;
+            c + vec2(-5.5 * a.cos(), 1.0 + 5.5 * a.sin())
+        }).collect();
+        ui.painter().line(arc, st);
+        ui.painter().line_segment([c + vec2(-5.5, -6.0), c + vec2(-5.5, 1.0)], st);
+        ui.painter().line_segment([c + vec2(5.5, -6.0), c + vec2(5.5, 1.0)], st);
+        if resp.clicked() {
+            self.s.magnet = !self.s.magnet;
+        }
+        resp.on_hover_text(t("マグネット: 始値・高値・安値・終値に吸着", "Magnet: snap to OHLC"));
+        // 連続描画・ロック・非表示・一括削除
+        let mut wipe = false;
+        for kind in 0..4u8 {
+            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+            let on = match kind {
+                0 => self.s.keep_tool,
+                1 => self.s.lock_draw,
+                2 => self.s.hide_draw,
+                _ => false,
+            };
+            if on {
+                ui.painter().rect_filled(r, 2.0, th.raised);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 2.0, th.raised.gamma_multiply(0.6));
+            }
+            let col = if on { th.accent } else if resp.hovered() { th.text } else { th.dim };
+            let (c, s, p) = (r.center(), Stroke::new(1.4, col), ui.painter());
+            match kind {
+                0 => {
+                    p.line_segment([c + vec2(-7.0, 6.0), c + vec2(3.0, -4.0)], s);
+                    p.line_segment([c + vec2(4.0, -6.0), c + vec2(8.0, -6.0)], s);
+                    p.line_segment([c + vec2(6.0, -8.0), c + vec2(6.0, -4.0)], s);
+                    p.line_segment([c + vec2(4.0, 5.0), c + vec2(8.0, 5.0)], s);
+                    p.line_segment([c + vec2(6.0, 3.0), c + vec2(6.0, 7.0)], s);
+                }
+                1 => {
+                    p.rect_stroke(Rect::from_center_size(c + vec2(0.0, 2.5), vec2(12.0, 9.0)), 1.0, s, StrokeKind::Middle);
+                    let arc: Vec<Pos2> = (0..=8).map(|k| {
+                        let a = std::f32::consts::PI * (1.0 + k as f32 / 8.0);
+                        c + vec2(3.5 * a.cos(), -2.0 + 4.5 * a.sin())
+                    }).collect();
+                    p.line(arc, s);
+                }
+                2 => {
+                    let eye: Vec<Pos2> = (0..=20).map(|k| {
+                        let a = std::f32::consts::TAU * k as f32 / 20.0;
+                        c + vec2(8.0 * a.cos(), 4.5 * a.sin())
+                    }).collect();
+                    p.line(eye, s);
+                    p.circle_filled(c, 1.8, col);
+                    p.line_segment([c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)], s);
+                }
+                _ => {
+                    p.line_segment([c + vec2(-6.5, -5.0), c + vec2(6.5, -5.0)], s);
+                    p.line_segment([c + vec2(-2.0, -7.5), c + vec2(2.0, -7.5)], s);
+                    p.line(vec![c + vec2(-5.0, -5.0), c + vec2(-4.0, 7.5), c + vec2(4.0, 7.5), c + vec2(5.0, -5.0)], s);
+                }
+            }
+            if resp.clicked() {
+                match kind {
+                    0 => self.s.keep_tool = !self.s.keep_tool,
+                    1 => self.s.lock_draw = !self.s.lock_draw,
+                    2 => self.s.hide_draw = !self.s.hide_draw,
+                    _ => wipe = true,
+                }
+            }
+            resp.on_hover_text(match kind {
+                0 => t("連続描画: 描いたあとも同じ道具のままにする", "Stay in drawing mode"),
+                1 => t("描画をロック: 動かせないようにする", "Lock drawings"),
+                2 => t("描画をすべて隠す", "Hide all drawings"),
+                _ => t("この銘柄の描画をすべて消す(元に戻せます)", "Remove all drawings on this symbol (undoable)"),
+            });
+        }
+        if wipe {
+            let sym = self.active().cfg.symbol.clone();
+            self.s.drawings.remove(&sym);
+            self.selected = None;
+        }
+        ui.add_space(4.0);
+        for col in [PALETTE[0], PALETTE[6], PALETTE[1], PALETTE[3], PALETTE[2], [230, 223, 208, 255]] {
+            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 14.0), Sense::click());
+            let sw = Rect::from_center_size(r.center(), vec2(16.0, 8.0));
+            ui.painter().rect_filled(sw, 1.0, c32(col));
+            if self.s.draw_color == col {
+                ui.painter().rect_stroke(sw.expand(2.0), 1.0, Stroke::new(1.0, th.text), StrokeKind::Outside);
+            }
+            if resp.clicked() {
+                self.s.draw_color = col;
+                if let Some((s, k)) = &self.selected {
+                    if let Some(d) = self.s.drawings.get_mut(s).and_then(|l| l.get_mut(*k)) {
+                        d.color = col;
+                    }
+                }
+            }
+        }
+    }
+
+    // ───────────── 右の銘柄リストとアラート ─────────────
+    fn side(&mut self, ui: &mut Ui, th: &Theme) {
+        ui.add_space(4.0);
+        self.s.list_sel = self.s.list_sel.min(self.s.lists.len() - 1);
+        let sel = self.s.list_sel;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let w = (ui.available_width() - 34.0).max(60.0);
+            let mut dl = None;
+            // リストが何十個あっても選べるように、背を高くして名前で絞り込めるようにする
+            let r = egui::ComboBox::from_id_salt("lists").width(w).height(560.0).selected_text(self.s.lists[sel].name.clone()).show_ui(ui, |ui| {
+                let f = ui.add(egui::TextEdit::singleline(&mut self.list_filter).desired_width(f32::INFINITY).hint_text(t("リストを名前で探す", "Filter lists")));
+                if self.list_filter.is_empty() && !f.has_focus() {
+                    f.request_focus();
+                }
+                let q = self.list_filter.to_lowercase();
+                for (k, l) in self.s.lists.iter().enumerate() {
+                    if !(q.is_empty() || l.name.to_lowercase().contains(&q)) {
+                        continue;
+                    }
+                    // 右端のボタンで、そのリストの銘柄をまとめて取り寄せる
+                    let n_mt5 = l.symbols.iter().filter(|s| data::source(s) == "MT5").count();
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        let hot = resp.hovered();
+                        if hot {
+                            ui.painter().rect_filled(r, 3.0, th.raised);
+                        }
+                        let col = if n_mt5 == 0 { th.dim.gamma_multiply(0.5) } else if hot { th.accent } else { th.dim };
+                        let st = Stroke::new(1.5, col);
+                        let c = r.center();
+                        let p = ui.painter();
+                        p.line_segment([c + vec2(0.0, -6.0), c + vec2(0.0, 2.0)], st);
+                        p.line_segment([c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0)], st);
+                        p.line_segment([c + vec2(3.5, -1.5), c + vec2(0.0, 2.0)], st);
+                        p.line_segment([c + vec2(-6.0, 1.0), c + vec2(-6.0, 5.5)], st);
+                        p.line_segment([c + vec2(-6.0, 5.5), c + vec2(6.0, 5.5)], st);
+                        p.line_segment([c + vec2(6.0, 5.5), c + vec2(6.0, 1.0)], st);
+                        if resp.clicked() {
+                            dl = Some(k);
+                        }
+                        resp.on_hover_text(if n_mt5 == 0 {
+                            t("MT5 の銘柄がないので、まとめて取るものはありません", "No MT5 symbols to download").to_string()
+                        } else {
+                            format!("{} {n_mt5} {}", t("このリストの MT5", "Download the full history of"), t("銘柄の過去の足を、まとめて取り寄せる", "MT5 symbols in this list"))
+                        });
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.selectable_value(&mut self.s.list_sel, k, format!("{}  ({})", l.name, l.symbols.len()));
+                        });
+                    });
+                }
+            });
+            if r.inner.is_none() && !self.list_filter.is_empty() {
+                self.list_filter.clear();
+            }
+            if let Some(k) = dl {
+                self.download_list(k, ui.input(|i| i.time));
+            }
+            ui.menu_button("…", |ui| {
+                if ui.button(t("新しいリスト", "New list")).clicked() {
+                    let name = format!("{} {}", t("リスト", "List"), self.s.lists.len() + 1);
+                    self.s.lists.push(WatchList { name: name.clone(), symbols: Vec::new() });
+                    self.s.list_sel = self.s.lists.len() - 1;
+                    self.list_rename = Some(name);
+                    ui.close();
+                }
+                if ui.button(t("名前を変える", "Rename")).clicked() {
+                    self.list_rename = Some(self.s.lists[sel].name.clone());
+                    ui.close();
+                }
+                if ui.button(t("銘柄をまとめて指定…", "Add many symbols…")).clicked() {
+                    self.list_paste = Some(String::new());
+                    ui.close();
+                }
+                if ui.button(t("銘柄を指定してダウンロード…", "Download symbols…")).clicked() {
+                    self.list_paste = Some(String::new());
+                    ui.close();
+                }
+                if ui.button(t("このリストを全部ダウンロード", "Download this whole list")).clicked() {
+                    let now = ui.input(|i| i.time);
+                    self.download_list(sel, now);
+                    ui.close();
+                }
+                if ui.button(t("今の画面の銘柄をまとめて追加", "Add all open charts")).clicked() {
+                    let syms: Vec<String> = self.panes.iter().map(|p| p.cfg.symbol.clone()).collect();
+                    self.add_to_list(sel, syms);
+                    ui.close();
+                }
+                if self.s.lists.len() > 1 && ui.button(t("このリストを消す", "Delete this list")).clicked() {
+                    self.s.lists.remove(sel);
+                    self.s.list_sel = 0;
+                    ui.close();
+                }
+            });
+        });
+        let sel = self.s.list_sel.min(self.s.lists.len() - 1);
+        if let Some(buf) = &mut self.list_rename {
+            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY).hint_text(t("リストの名前を入れて Enter", "List name + Enter")));
+            if r.lost_focus() {
+                if !buf.trim().is_empty() {
+                    self.s.lists[sel].name = buf.trim().to_string();
+                }
+                self.list_rename = None;
+            } else if !r.has_focus() {
+                r.request_focus();
+            }
+        }
+        // まとめて指定: 改行・カンマ・空白区切りで貼り付けられる
+        if let Some(mut buf) = self.list_paste.take() {
+            ui.label(egui::RichText::new(t("銘柄を改行・カンマ・空白で区切って入れてください(例: LMT, RTX, NOC)。「追加」はリストに入れて過去の足も取り寄せ、「ダウンロードだけ」はリストに入れずに取り寄せます。", "Symbols separated by newlines, commas or spaces (e.g. LMT, RTX). Add puts them in the list and downloads history; Download only skips the list.")).color(th.dim).size(11.0));
+            ui.add(egui::TextEdit::multiline(&mut buf).desired_rows(4).desired_width(f32::INFINITY));
+            let n = self.pick_many(&buf).len();
+            let mut keep = true;
+            ui.horizontal(|ui| {
+                if ui.add_enabled(n > 0, egui::Button::new(format!("{n} {}", t("銘柄を追加", "symbols: add")))).clicked() {
+                    let syms = self.pick_many(&buf);
+                    self.add_to_list(sel, syms);
+                    keep = false;
+                }
+                if ui.add_enabled(n > 0, egui::Button::new(t("⤓ ダウンロードだけ", "⤓ Download only"))).clicked() {
+                    let syms = self.pick_many(&buf);
+                    let now = ui.input(|i| i.time);
+                    self.download_syms(&format!("{} {}", syms.len(), t("銘柄", "symbols")), &syms, now);
+                    keep = false;
+                }
+                if ui.button(t("やめる", "Cancel")).clicked() {
+                    keep = false;
+                }
+            });
+            if keep {
+                self.list_paste = Some(buf);
+            }
+        }
+        let add = ui.add(egui::TextEdit::singleline(&mut self.watch_input).desired_width(f32::INFINITY).hint_text(t("銘柄を入力して Enter(カンマ区切りで複数)", "Symbol(s) + Enter, comma separated")));
+        let q = self.watch_input.clone();
+        if let Some(sym) = self.sym_popup(ui, &add, "watch", &q, th) {
+            self.add_to_list(sel, vec![sym]);
+            self.watch_input.clear();
+            ui.memory_mut(|m| m.surrender_focus(add.id));
+        }
+        if add.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let syms = self.pick_many(&self.watch_input.clone());
+            self.add_to_list(sel, syms);
+            self.watch_input.clear();
+        }
+        // 別のリストに切り替えたら、選んでいた銘柄は外す
+        if self.watch_pick_list != sel {
+            self.watch_pick.clear();
+            self.watch_anchor = None;
+            self.watch_pick_list = sel;
+        }
+        let now = ui.input(|i| i.time);
+        if self.watch_pick.is_empty() {
+            ui.add(egui::Label::new(egui::RichText::new(t("⌘/Ctrl・Shift+クリックで複数選んでダウンロード", "⌘/Ctrl or Shift-click to select and download")).color(th.dim).size(10.5)).wrap());
+        } else {
+            let mut clear = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("{} {}", self.watch_pick.len(), t("選択中", "selected"))).size(11.5));
+                if ui.small_button(t("⤓ ダウンロード", "⤓ Download")).clicked() {
+                    let order: Vec<String> = self.s.lists[sel].symbols.iter().filter(|s| self.watch_pick.contains(*s)).cloned().collect();
+                    self.download_syms(&format!("{} {}", order.len(), t("銘柄", "symbols")), &order, now);
+                    if self.dl_confirm.is_none() {
+                        clear = true;
+                    }
+                }
+                if ui.small_button(t("外す", "Clear")).clicked() {
+                    clear = true;
+                }
+            });
+            if clear || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.watch_pick.clear();
+                self.watch_anchor = None;
+            }
+        }
+        let cur = self.active().cfg.symbol.clone();
+        let mut pick = None;
+        let mods = ui.input(|i| i.modifiers);
+        // (行, 修飾キー) 複数選択のクリック
+        let mut sel_click: Option<usize> = None;
+        let mut dl_one: Option<Vec<String>> = None;
+        let picked = &self.watch_pick;
+        // (行, 操作) 操作: -1 上へ / -2 下へ / -3 外す / 0以上 そのリストへ移す
+        let mut act: Option<(usize, i64)> = None;
+        let others: Vec<(usize, String)> = self.s.lists.iter().enumerate().filter(|(k, _)| *k != sel).map(|(k, l)| (k, l.name.clone())).collect();
+        let syms = &self.s.lists[sel].symbols;
+        let h = (ui.available_height() * 0.62).max(120.0);
+        if syms.is_empty() {
+            ui.label(egui::RichText::new(t("このリストは空です。上の欄に銘柄を入れて追加します。", "This list is empty. Type a symbol above to add one.")).color(th.dim).size(11.5));
+        }
+        // 見えている行だけ描く(何千銘柄のリストでも重くならない)
+        let mut vis = 0..0;
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+        egui::ScrollArea::vertical().id_salt("watch").max_height(h).auto_shrink([false, false]).show_rows(ui, 26.0, syms.len(), |ui, range| {
+            vis = range.clone();
+            for k in range {
+                let sym = &syms[k];
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                let p = ui.painter();
+                let on = picked.contains(sym);
+                if on {
+                    p.rect_filled(r, 0.0, th.accent.gamma_multiply(0.22));
+                } else if *sym == cur {
+                    p.rect_filled(r, 0.0, th.raised);
+                } else if resp.hovered() {
+                    p.rect_filled(r, 0.0, th.raised.gamma_multiply(0.5));
+                }
+                if *sym == cur {
+                    p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0, th.accent));
+                }
+                p.text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, data::display(sym), egui::FontId::proportional(12.5), th.text);
+                if let Some(q) = self.hub.quotes.get(sym) {
+                    let col = if q.pct >= 0.0 { th.up } else { th.down };
+                    p.text(pos2(r.right() - 58.0, r.center().y), Align2::RIGHT_CENTER, fmt_price(q.last), egui::FontId::monospace(11.0), th.text);
+                    p.text(pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, format!("{:+.2}%", q.pct), egui::FontId::monospace(11.0), col);
+                }
+                p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, th.grid));
+                if resp.clicked() {
+                    if mods.command || mods.shift {
+                        sel_click = Some(k);
+                    } else {
+                        pick = Some(sym.clone());
+                    }
+                }
+                resp.context_menu(|ui| {
+                    // 選んでいる行を右クリックしたら選んだ銘柄全部、そうでなければこの銘柄だけ
+                    let label = if on && picked.len() > 1 {
+                        format!("{} {} {}", t("選んだ", "Download"), picked.len(), t("銘柄の過去の足をダウンロード", "selected symbols"))
+                    } else {
+                        t("この銘柄の過去の足をダウンロード", "Download this symbol's history").to_string()
+                    };
+                    if ui.button(format!("⤓ {label}")).clicked() {
+                        dl_one = Some(if on && picked.len() > 1 { syms.iter().filter(|s| picked.contains(*s)).cloned().collect() } else { vec![sym.clone()] });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if k > 0 && ui.button(t("上へ", "Move up")).clicked() {
+                        act = Some((k, -1));
+                        ui.close();
+                    }
+                    if k + 1 < syms.len() && ui.button(t("下へ", "Move down")).clicked() {
+                        act = Some((k, -2));
+                        ui.close();
+                    }
+                    if !others.is_empty() {
+                        ui.menu_button(t("別のリストへ移す", "Move to list"), |ui| {
+                            for (j, name) in &others {
+                                if ui.button(name).clicked() {
+                                    act = Some((k, *j as i64));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    if ui.button(t("リストから外す", "Remove")).clicked() {
+                        act = Some((k, -3));
+                        ui.close();
+                    }
+                });
+            }
+        });
+        ui.spacing_mut().item_spacing.y = gap;
+        if let Some(k) = sel_click {
+            let list = &self.s.lists[sel].symbols;
+            match self.watch_anchor.filter(|_| mods.shift) {
+                // Shift: 起点から、ここまでをまとめて選ぶ
+                Some(a) => {
+                    let (lo, hi) = (a.min(k), a.max(k).min(list.len() - 1));
+                    self.watch_pick.extend(list[lo..=hi].iter().cloned());
+                }
+                None => {
+                    let s = list[k].clone();
+                    if !self.watch_pick.remove(&s) {
+                        self.watch_pick.insert(s);
+                    }
+                    self.watch_anchor = Some(k);
+                }
+            }
+        }
+        if let Some(v) = dl_one {
+            let name = if v.len() == 1 { data::display(&v[0]).to_string() } else { format!("{} {}", v.len(), t("銘柄", "symbols")) };
+            self.download_syms(&name, &v, now);
+        }
+        let syms = &self.s.lists[sel].symbols;
+        self.watch_vis = syms[vis.start.saturating_sub(5)..(vis.end + 5).min(syms.len())].to_vec();
+        if let Some(s) = pick {
+            self.set_symbol(&s);
+        }
+        if let Some((k, a)) = act {
+            let list = &mut self.s.lists[sel].symbols;
+            match a {
+                -1 => list.swap(k, k - 1),
+                -2 => list.swap(k, k + 1),
+                -3 => {
+                    list.remove(k);
+                }
+                j => {
+                    let sym = list.remove(k);
+                    let dst = &mut self.s.lists[j as usize].symbols;
+                    if !dst.contains(&sym) {
+                        dst.push(sym);
+                    }
+                }
+            }
+        }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(t("アラート", "Alerts")).color(th.dim).size(11.5));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(t("＋ 現在値で追加", "+ at last price")).clicked() {
+                    let key = (cur.clone(), self.active().cfg.tf);
+                    if let Some(b) = self.hub.feeds.get(&key).and_then(|f| f.bars.last()) {
+                        self.s.alerts.push(Alert { symbol: cur.clone(), price: b.c, cond: AlertCond::Cross, active: false, fired_at: None, last: None });
+                    }
+                }
+            });
+        });
+        let tz = self.s.tz_min;
+        let mut del = None;
+        egui::ScrollArea::vertical().id_salt("alerts").auto_shrink([false, false]).show(ui, |ui| {
+            if self.s.alerts.is_empty() {
+                ui.label(egui::RichText::new(t("チャートを右クリックすると、その価格にアラートを置けます。", "Right-click a chart to add an alert at that price.")).color(th.dim).size(11.5));
+            }
+            for (k, a) in self.s.alerts.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if ui.checkbox(&mut a.active, "").changed() {
+                        a.last = None;
+                        a.fired_at = None;
+                    }
+                    ui.label(egui::RichText::new(data::display(&a.symbol)).size(12.0));
+                    let label = match a.cond {
+                        AlertCond::Above => "≥",
+                        AlertCond::Below => "≤",
+                        AlertCond::Cross => "×",
+                    };
+                    if ui.small_button(label).on_hover_text(t("条件を切り替え: 以上 / 以下 / 到達", "Toggle: above / below / cross")).clicked() {
+                        a.cond = match a.cond {
+                            AlertCond::Above => AlertCond::Below,
+                            AlertCond::Below => AlertCond::Cross,
+                            AlertCond::Cross => AlertCond::Above,
+                        };
+                    }
+                    let speed = a.price.abs() * 0.0005;
+                    ui.add(egui::DragValue::new(&mut a.price).speed(speed).max_decimals(8));
+                    if ui.small_button("×").clicked() {
+                        del = Some(k);
+                    }
+                });
+                if let Some(ft) = a.fired_at {
+                    ui.label(egui::RichText::new(format!("   {} {}", t("通知済み", "fired"), sumi_core::timefmt::fmt_full(ft, tz))).color(th.accent).size(11.0));
+                }
+            }
+        });
+        if let Some(k) = del {
+            self.s.alerts.remove(k);
+        }
+    }
+
+    // ───────────── 別ウィンドウ ─────────────
+    /// 画面 i のチャートを別ウィンドウに出す。デスクトップ版は本物のウィンドウ、ブラウザ版は新しい窓
+    fn pop_out(&mut self, i: usize) {
+        let Some(p) = self.panes.get(i) else { return };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = p;
+            let opened = web_sys::window().and_then(|w| w.open_with_url_and_target_and_features(&format!("?solo={i}"), "_blank", "popup,width=1100,height=700").ok().flatten());
+            if opened.is_none() {
+                self.toast(t("新しい窓を開けませんでした(ブラウザのポップアップを許可してください)", "Could not open a window (allow pop-ups)"));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cfg = p.cfg.clone();
+            self.pops.push((self.next_pop, Pane::new(cfg), String::new()));
+            self.next_pop += 1;
+        }
+    }
+
+    /// 別ウィンドウのチャートを描く。デスクトップ版はそれぞれ別の OS のウィンドウになり、ほかのモニターへ動かせる
+    fn pop_windows(&mut self, ctx: &egui::Context, th: &Theme, now_ms: i64) {
+        let mut close = Vec::new();
+        for k in 0..self.pops.len() {
+            let (id, ref p, _) = self.pops[k];
+            let title = format!("Sumi Chart — {} {}", data::display(&p.cfg.symbol), p.cfg.tf.label());
+            let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1000.0, 640.0]).with_min_inner_size([360.0, 260.0]);
+            let closed = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("sumi_pop", id)), builder, |ui, _class| {
+                let req = ui.ctx().input(|i| i.viewport().close_requested());
+                let mut x = false;
+                egui::CentralPanel::no_frame().show(ui, |ui| x = self.pop_ui(ui, th, now_ms, k));
+                req || x
+            });
+            if closed {
+                close.push(k);
+            }
+        }
+        for k in close.into_iter().rev() {
+            self.pops.remove(k);
+        }
+    }
+
+    /// 別ウィンドウ1つ分: 上に銘柄と時間足、下にチャート。閉じるが押されたら true
+    fn pop_ui(&mut self, ui: &mut Ui, th: &Theme, now_ms: i64, k: usize) -> bool {
+        let mut close = false;
+        let Some(entry) = self.pops.get_mut(k) else { return false };
+        let (mut buf, cur_sym, cur_tf) = (std::mem::take(&mut entry.2), entry.1.cfg.symbol.clone(), entry.1.cfg.tf);
+        let mut new_sym: Option<String> = None;
+        let mut new_tf: Option<Tf> = None;
+        let bar = Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), 32.0));
+        ui.painter().rect_filled(bar, 0.0, th.panel);
+        let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        if buf.is_empty() {
+            buf = data::display(&cur_sym).to_string();
+        }
+        let edit = bui.add(egui::TextEdit::singleline(&mut buf).desired_width(130.0).hint_text(t("銘柄", "Symbol")));
+        let q = buf.clone();
+        if edit.has_focus() || self.pop_rects.contains_key("pop") {
+            if let Some(sym) = self.sym_popup(&bui, &edit, "pop", &q, th) {
+                new_sym = Some(sym);
+            }
+        }
+        if edit.lost_focus() && bui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let sym = self.pick_source(&buf);
+            if !sym.is_empty() {
+                new_sym = Some(sym);
+            }
+        }
+        if new_sym.is_some() || (!edit.has_focus() && !edit.lost_focus()) {
+            buf.clear();
+        }
+        for tf in Tf::QUICK.into_iter().chain([Tf::Mo1]) {
+            if bui.selectable_label(cur_tf == tf, tf.label()).clicked() {
+                new_tf = Some(tf);
+            }
+        }
+        bui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if self.solo { t("この窓を閉じる", "Close window") } else { t("閉じる", "Close") };
+            if ui.button(label).clicked() {
+                close = true;
+                #[cfg(target_arch = "wasm32")]
+                if let Some(w) = web_sys::window() {
+                    let _ = w.close();
+                }
+            }
+            if self.solo {
+                ui.label(egui::RichText::new(t("この窓での変更・描画は保存されません", "Changes here are not saved")).color(th.dim).size(11.0));
+            }
+        });
+        let Some(entry) = self.pops.get_mut(k) else { return close };
+        entry.2 = buf;
+        if let Some(sym) = new_sym {
+            entry.1.cfg.symbol = sym;
+            entry.1.reset_view();
+            entry.1.cache.clear();
+        }
+        if let Some(tf) = new_tf {
+            entry.1.cfg.tf = tf;
+            entry.1.reset_view();
+            entry.1.cache.clear();
+        }
+        // チャート
+        let rect = Rect::from_min_max(pos2(ui.max_rect().left(), bar.bottom()), ui.max_rect().max);
+        let mut pane = std::mem::replace(&mut self.pops[k].1, Pane::new(self.panes[0].cfg.clone()));
+        let key = (pane.cfg.symbol.clone(), pane.cfg.tf);
+        let mut cross_out = None;
+        let out = {
+            let mut cx = Cx {
+                th: *th,
+                tz_min: self.s.tz_min,
+                tool: &mut self.tool,
+                pending: &mut self.pending,
+                drawings: &mut self.s.drawings,
+                selected: &mut self.selected,
+                alerts: &mut self.s.alerts,
+                scripts: &self.s.scripts,
+                compiled: &mut self.compiled,
+                cross_in: None,
+                cross_out: &mut cross_out,
+                magnet: self.s.magnet,
+                now_ms,
+                active: true,
+                multi: false,
+                draw_color: self.s.draw_color,
+                global: &mut self.s.global_inds,
+                replay_cut: None,
+                keep_tool: self.s.keep_tool,
+                lock: self.s.lock_draw,
+                hide_draw: self.s.hide_draw,
+                hide_legend: self.s.hide_legend,
+                feeds: &self.hub.feeds,
+            };
+            let feed = cx.feeds.get(&key);
+            pane.show(ui, rect, feed, &mut cx, 1000 + k)
+        };
+        self.pops[k].1 = pane;
+        if out.want_more {
+            self.hub.load_more(&key);
+        }
+        if out.retry {
+            self.hub.retry(&key);
+        }
+        close
+    }
+
+    // ───────────── チャートの並び ─────────────
+    fn grid(&mut self, ui: &mut Ui, th: &Theme, now_ms: i64) {
+        let area = ui.available_rect_before_wrap();
+        ui.allocate_rect(area, Sense::hover());
+        let (cols, rows) = LAYOUTS[self.s.layout];
+        let multi = self.panes.len() > 1;
+        if self.s.col_w.len() != cols {
+            self.s.col_w = vec![1.0; cols];
+        }
+        if self.s.row_h.len() != rows {
+            self.s.row_h = vec![1.0; rows];
+        }
+        // 比から、区切りの位置を出す
+        let edges = |w: &[f32], start: f32, len: f32| -> Vec<f32> {
+            let tot: f32 = w.iter().sum();
+            let mut acc = 0.0;
+            let mut v = vec![start];
+            for x in w {
+                acc += x;
+                v.push((start + len * acc / tot).round());
+            }
+            v
+        };
+        let xs = edges(&self.s.col_w, area.left(), area.width());
+        let ys = edges(&self.s.row_h, area.top(), area.height());
+        let mut rects = Vec::with_capacity(self.panes.len());
+        let mut new_cross = None;
+        let mut pop = None;
+        for i in 0..self.panes.len() {
+            let (c, r) = (i % cols, i / cols);
+            let rect = Rect::from_min_max(pos2(xs[c], ys[r]), pos2(xs[c + 1], ys[r + 1]));
+            rects.push(rect);
+            let key = (self.panes[i].cfg.symbol.clone(), self.panes[i].cfg.tf);
+            let mut cross_out = None;
+            let mut cx = Cx {
+                th: *th,
+                tz_min: self.s.tz_min,
+                tool: &mut self.tool,
+                pending: &mut self.pending,
+                drawings: &mut self.s.drawings,
+                selected: &mut self.selected,
+                alerts: &mut self.s.alerts,
+                scripts: &self.s.scripts,
+                compiled: &mut self.compiled,
+                cross_in: self.cross.filter(|c| self.s.sync_cross && c.1 != i).map(|c| c.0),
+                cross_out: &mut cross_out,
+                magnet: self.s.magnet,
+                now_ms,
+                active: i == self.s.active,
+                multi,
+                draw_color: self.s.draw_color,
+                global: &mut self.s.global_inds,
+                replay_cut: self.replay.as_ref().map(|r| r.cut),
+                keep_tool: self.s.keep_tool,
+                lock: self.s.lock_draw,
+                hide_draw: self.s.hide_draw,
+                hide_legend: self.s.hide_legend,
+                feeds: &self.hub.feeds,
+            };
+            let out = self.panes[i].show(ui, rect, self.hub.feeds.get(&key), &mut cx, i);
+            if let Some(tm) = cross_out {
+                new_cross = Some((tm, i));
+            }
+            if out.activate && self.s.active != i {
+                self.s.active = i;
+                self.pending.clear();
+            }
+            if out.want_more {
+                self.hub.load_more(&key);
+            }
+            if out.retry {
+                self.hub.retry(&key);
+            }
+            if let Some(uid) = out.settings {
+                self.ind_settings = Some((i, uid));
+            }
+            if let Some(cut) = out.replay_from {
+                self.replay = Some(Replay { cut, playing: false, speed: 2.0, next: 0.0 });
+            }
+            if out.pop_out {
+                pop = Some(i);
+            }
+        }
+        if let Some(i) = pop {
+            self.pop_out(i);
+        }
+        self.cross = new_cross;
+
+        // 画面の境目: 引っぱると幅・高さが変わる。ダブルクリックで均等に戻す
+        let id = ui.scope_id();
+        let p = ui.painter().clone();
+        for (vertical, n) in [(true, cols), (false, rows)] {
+            // 1画面のときは境目が無い(下の for は回らない)
+            let n = if multi { n } else { 1 };
+            for k in 1..n {
+                let r = if vertical { Rect::from_min_max(pos2(xs[k] - 3.0, area.top()), pos2(xs[k] + 3.0, area.bottom())) } else { Rect::from_min_max(pos2(area.left(), ys[k] - 3.0), pos2(area.right(), ys[k] + 3.0)) };
+                let resp = ui.interact(r, id.with(("split", vertical, k)), Sense::click_and_drag());
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(if vertical { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+                    p.rect_filled(r.shrink(2.0), 0.0, th.accent);
+                }
+                let w = if vertical { &mut self.s.col_w } else { &mut self.s.row_h };
+                if resp.dragged() {
+                    let tot: f32 = w.iter().sum();
+                    let len = if vertical { area.width() } else { area.height() };
+                    let d = (if vertical { resp.drag_delta().x } else { resp.drag_delta().y }) / len.max(1.0) * tot;
+                    let min = tot * 0.1;
+                    let d = d.clamp(-(w[k - 1] - min).max(0.0), (w[k] - min).max(0.0));
+                    w[k - 1] += d;
+                    w[k] -= d;
+                }
+                if resp.double_clicked() {
+                    w.iter_mut().for_each(|x| *x = 1.0);
+                }
+            }
+        }
+
+        // 右上の点々: 別の画面の上で離すと入れ替え、チャートの外へ引っぱり出して離すと別ウィンドウ。ダブルクリックでも別ウィンドウ
+        let mut pop_now = None;
+        for (i, rect) in rects.iter().enumerate() {
+            let g = Rect::from_min_size(pos2(rect.right() - 22.0, rect.top() + 4.0), vec2(18.0, 18.0));
+            let resp = ui.interact(g, id.with(("grip", i)), Sense::click_and_drag());
+            if resp.double_clicked() {
+                pop_now = Some(i);
+            }
+            let hot = resp.hovered() || self.drag_pane == Some(i);
+            if hot {
+                p.rect_filled(g, 2.0, th.raised);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            for dx in [-3.0, 3.0] {
+                for dy in [-4.5, 0.0, 4.5] {
+                    p.circle_filled(g.center() + vec2(dx, dy), 1.3, if hot { th.text } else { th.dim.gamma_multiply(0.7) });
+                }
+            }
+            if resp.drag_started() {
+                self.drag_pane = Some(i);
+            }
+            resp.on_hover_text(if multi {
+                t("別の画面の上で離すと入れ替え。チャートの外へ引っぱり出すか、ダブルクリックで別ウィンドウ(別のモニターへ動かせます)", "Drop on another chart to swap. Drag outside the charts or double-click to open in a new window")
+            } else {
+                t("チャートの外へ引っぱり出すか、ダブルクリックで別ウィンドウ(別のモニターへ動かせます)", "Drag outside the charts or double-click to open in a new window")
+            });
+        }
+        if let Some(i) = pop_now {
+            self.drag_pane = None;
+            self.pop_out(i);
+            return;
+        }
+        if let Some(from) = self.drag_pane {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let ptr = ui.ctx().pointer_latest_pos();
+            let target = ptr.and_then(|q| rects.iter().position(|r| r.contains(q))).filter(|k| *k != from);
+            // チャートの並びの外(ウィンドウの外も)へ出たら、離したときに別ウィンドウにする
+            let outside = ptr.is_none_or(|q| !area.shrink(2.0).contains(q));
+            p.rect_filled(rects[from], 0.0, th.bg.gamma_multiply(0.45));
+            if outside {
+                p.rect_stroke(area.shrink(1.0), 0.0, Stroke::new(2.0, th.accent), StrokeKind::Inside);
+                let tip = t("ここで離すと別ウィンドウで開きます", "Release to open in a new window");
+                let at = ptr.map(|q| q.clamp(area.min + vec2(140.0, 20.0), area.max - vec2(140.0, 20.0))).unwrap_or(area.center());
+                let g = p.layout_no_wrap(tip.to_string(), egui::FontId::proportional(14.0), th.text);
+                let r = Rect::from_center_size(at, g.size() + vec2(16.0, 10.0));
+                p.rect_filled(r, 3.0, th.panel);
+                p.rect_stroke(r, 3.0, Stroke::new(1.0, th.accent), StrokeKind::Inside);
+                p.galley(r.min + vec2(8.0, 5.0), g, th.text);
+            }
+            if let Some(k) = target {
+                p.rect_filled(rects[k], 0.0, th.accent.gamma_multiply(0.14));
+                p.rect_stroke(rects[k], 0.0, Stroke::new(2.0, th.accent), StrokeKind::Inside);
+                p.text(rects[k].center(), Align2::CENTER_CENTER, t("ここと入れ替え", "Swap here"), egui::FontId::proportional(15.0), th.text);
+            }
+            if ui.input(|i| i.pointer.any_released()) || !ui.input(|i| i.pointer.any_down()) {
+                if outside {
+                    self.drag_pane = None;
+                    self.pop_out(from);
+                    return;
+                }
+                if let Some(k) = target {
+                    self.panes.swap(from, k);
+                    self.s.active = if self.s.active == from { k } else if self.s.active == k { from } else { self.s.active };
+                    self.ind_settings = None;
+                }
+                self.drag_pane = None;
+            }
+        }
+    }
+
+    // ───────────── 窓 ─────────────
+    fn windows(&mut self, ctx: &egui::Context, th: &Theme) {
+        // 指標を追加
+        let mut open = self.show_inds;
+        let mut add: Option<IndKind> = None;
+        egui::Window::new(t("指標を追加", "Add indicator")).open(&mut open).default_pos([64.0, 56.0]).default_width(330.0).default_height(460.0).show(ctx, |ui| {
+            if self.panes.len() > 1 {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("追加先", "Add to")).color(th.dim).size(11.5));
+                    ui.selectable_value(&mut self.s.add_global, false, t("この画面だけ", "This chart"));
+                    ui.selectable_value(&mut self.s.add_global, true, t("すべての画面(共通)", "All charts"));
+                });
+            }
+            egui::CollapsingHeader::new(format!("{} ({})", t("テンプレート", "Templates"), self.s.templates.len())).id_salt("tpl").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.tpl_name).desired_width(150.0).hint_text(t("名前", "Name")));
+                    if ui.button(t("今の指標を保存", "Save current set")).clicked() {
+                        let name = if self.tpl_name.trim().is_empty() { format!("{} {}", t("テンプレート", "Template"), self.s.templates.len() + 1) } else { self.tpl_name.trim().to_string() };
+                        let k = self.s.active.min(self.panes.len() - 1);
+                        let inds = self.s.global_inds.iter().chain(self.panes[k].cfg.inds.iter()).cloned().collect();
+                        self.s.templates.retain(|x| x.name != name);
+                        self.s.templates.push(IndTemplate { name, inds });
+                        self.tpl_name.clear();
+                    }
+                });
+                let (mut apply, mut del) = (None, None);
+                for (k, tp) in self.s.templates.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").clicked() {
+                            del = Some(k);
+                        }
+                        if ui.button(format!("{}  ({})", tp.name, tp.inds.len())).on_hover_text(t("この画面の指標を、このテンプレートに置き換えます", "Replace this chart's indicators with this template")).clicked() {
+                            apply = Some(k);
+                        }
+                    });
+                }
+                if let Some(k) = apply {
+                    let mut inds = self.s.templates[k].inds.clone();
+                    for i in &mut inds {
+                        self.s.next_uid += 1;
+                        i.uid = self.s.next_uid;
+                    }
+                    let a = self.s.active.min(self.panes.len() - 1);
+                    self.panes[a].cfg.inds = inds;
+                }
+                if let Some(k) = del {
+                    self.s.templates.remove(k);
+                }
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.ind_filter).desired_width(f32::INFINITY).hint_text(t("名前で絞り込み(例: RSI、移動平均)", "Filter by name")));
+            let f = self.ind_filter.to_lowercase();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let head = |ui: &mut Ui, s: &str| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(s).color(th.dim).size(11.5));
+                };
+                head(ui, t("自作スクリプト", "Your scripts"));
+                for s in self.s.scripts.iter().filter(|s| f.is_empty() || s.name.to_lowercase().contains(&f)) {
+                    if ui.selectable_label(false, &s.name).clicked() {
+                        add = Some(IndKind::Script(s.name.clone()));
+                    }
+                }
+                for overlay in [true, false] {
+                    head(ui, if overlay { t("価格に重ねる", "Overlays") } else { t("別枠に表示", "Oscillators & volume") });
+                    for d in indicators::ALL.iter().filter(|d| d.overlay == overlay && (f.is_empty() || d.name.to_lowercase().contains(&f) || d.jp.contains(&f) || d.id.contains(&f))) {
+                        let label = if crate::is_ja() { format!("{}   {}", d.name, d.jp) } else { d.name.to_string() };
+                        if ui.selectable_label(false, label).clicked() {
+                            add = Some(IndKind::Builtin(d.id.into()));
+                        }
+                    }
+                }
+            });
+        });
+        self.show_inds = open;
+        if let Some(k) = add {
+            self.add_ind(k);
+        }
+
+        // 指標の設定
+        if let Some((pi, uid)) = self.ind_settings {
+            let mut open = true;
+            let mut remove = false;
+            let mut flip_scope = false;
+            let mut copy_all = false;
+            let pi = pi.min(self.panes.len() - 1);
+            let multi = self.panes.len() > 1;
+            let is_global = self.s.global_inds.iter().any(|i| i.uid == uid);
+            let (title, inputs, plots) = self.panes[pi].cache.get(&uid).map(|c| (c.name.clone(), c.inputs.clone(), c.out.plots.iter().map(|p| (p.name.clone(), p.color)).collect::<Vec<_>>())).unwrap_or_default();
+            let list = if is_global { &mut self.s.global_inds } else { &mut self.panes[pi].cfg.inds };
+            let idx = list.iter().position(|i| i.uid == uid);
+            if let Some(idx) = idx {
+                let ind = &mut list[idx];
+                egui::Window::new(t("指標の設定", "Indicator settings")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                    ui.label(egui::RichText::new(title).strong());
+                    ui.add_space(4.0);
+                    egui::Grid::new("indgrid").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| match &ind.kind {
+                        IndKind::Builtin(id) => {
+                            let Some(def) = indicators::find(id) else { return };
+                            ind.params.resize(def.params.len(), f64::NAN);
+                            for (k, pd) in def.params.iter().enumerate() {
+                                if !ind.params[k].is_finite() {
+                                    ind.params[k] = pd.default;
+                                }
+                                ui.label(en_param(pd.name));
+                                if pd.name == indicators::SRC.name {
+                                    let names: [&str; 7] = if crate::is_ja() { indicators::SRC_NAMES } else { ["Close", "Open", "High", "Low", "HL2", "HLC3", "OHLC4"] };
+                                    egui::ComboBox::from_id_salt(k).selected_text(names[(ind.params[k] as usize).min(6)]).show_ui(ui, |ui| {
+                                        for (j, nm) in names.iter().enumerate() {
+                                            ui.selectable_value(&mut ind.params[k], j as f64, *nm);
+                                        }
+                                    });
+                                } else {
+                                    ui.add(egui::DragValue::new(&mut ind.params[k]).range(pd.min..=pd.max).speed(pd.step));
+                                }
+                                ui.end_row();
+                            }
+                            if def.params.is_empty() {
+                                ui.label(t("設定項目はありません", "No parameters"));
+                                ui.end_row();
+                            }
+                        }
+                        IndKind::Script(_) => {
+                            if ind.params.len() != inputs.len() {
+                                ind.params = inputs.iter().map(|i| i.default).collect();
+                            }
+                            for (k, inp) in inputs.iter().enumerate() {
+                                ui.label(&inp.title);
+                                if inp.is_bool {
+                                    let mut b = ind.params[k] != 0.0;
+                                    ui.checkbox(&mut b, "");
+                                    ind.params[k] = b as i32 as f64;
+                                } else {
+                                    ui.add(egui::DragValue::new(&mut ind.params[k]).speed(if inp.is_int { 1.0 } else { 0.05 }));
+                                    if inp.is_int {
+                                        ind.params[k] = ind.params[k].round();
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                            if inputs.is_empty() {
+                                ui.label(t("input() がないスクリプトです", "This script has no inputs"));
+                                ui.end_row();
+                            }
+                        }
+                    });
+                    // 色と太さ
+                    if !plots.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(t("色と太さ", "Colors and width")).color(th.dim).size(11.5));
+                        egui::Grid::new("colgrid").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+                            for (k, (name, shown)) in plots.iter().enumerate().take(8) {
+                                ui.label(if name.is_empty() { format!("{} {}", t("線", "Plot"), k + 1) } else { name.clone() });
+                                let mut col = ind.colors.get(k).copied().flatten().unwrap_or(*shown);
+                                if ui.color_edit_button_srgba_unmultiplied(&mut col).changed() {
+                                    if ind.colors.len() <= k {
+                                        ind.colors.resize(k + 1, None);
+                                    }
+                                    ind.colors[k] = Some(col);
+                                }
+                                ui.end_row();
+                            }
+                            ui.label(t("線の太さ", "Line width"));
+                            let mut w = if ind.width > 0.0 { ind.width } else { 1.5 };
+                            if ui.add(egui::DragValue::new(&mut w).range(0.5..=6.0).speed(0.1)).changed() {
+                                ind.width = w;
+                            }
+                            ui.end_row();
+                        });
+                    }
+                    if multi {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(t("表示する画面", "Show on")).color(th.dim).size(11.5));
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(!is_global, t("この画面だけ", "This chart")).clicked() && is_global {
+                                flip_scope = true;
+                            }
+                            if ui.selectable_label(is_global, t("すべての画面(共通)", "All charts")).clicked() && !is_global {
+                                flip_scope = true;
+                            }
+                        });
+                        if !is_global && ui.button(t("同じ設定をほかの画面にもコピー", "Copy to the other charts")).on_hover_text(t("コピーしたあとは、画面ごとに別々に変えられます", "Each copy can then be changed on its own")).clicked() {
+                            copy_all = true;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t("既定値に戻す", "Defaults")).clicked() {
+                            ind.params = match &ind.kind {
+                                IndKind::Builtin(id) => indicators::find(id).map(indicators::defaults).unwrap_or_default(),
+                                IndKind::Script(_) => inputs.iter().map(|i| i.default).collect(),
+                            };
+                            ind.colors.clear();
+                            ind.width = 0.0;
+                        }
+                        if ui.button(t("チャートから外す", "Remove")).clicked() {
+                            remove = true;
+                        }
+                    });
+                });
+                if remove {
+                    list.remove(idx);
+                    open = false;
+                } else if flip_scope {
+                    let ind = list.remove(idx);
+                    if is_global { self.panes[pi].cfg.inds.push(ind) } else { self.s.global_inds.push(ind) }
+                } else if copy_all {
+                    let src = list[idx].clone();
+                    for k in 0..self.panes.len() {
+                        if k != pi {
+                            let mut c = src.clone();
+                            self.s.next_uid += 1;
+                            c.uid = self.s.next_uid;
+                            self.panes[k].cfg.inds.push(c);
+                        }
+                    }
+                    self.toast(t("ほかの画面にコピーしました", "Copied to the other charts"));
+                }
+            } else {
+                open = false;
+            }
+            if !open {
+                self.ind_settings = None;
+            }
+        }
+
+        // スクリプト
+        let mut open = self.show_scripts;
+        let mut add: Option<String> = None;
+        let mut delete: Option<String> = None;
+        let mut sample_bt = false;
+        egui::Window::new(t("自作指標スクリプト", "Indicator scripts")).open(&mut open).default_pos([120.0, 70.0]).default_width(720.0).default_height(480.0).show(ctx, |ui| {
+            self.script_sel = self.script_sel.min(self.s.scripts.len().saturating_sub(1));
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(170.0);
+                    if ui.button(t("＋ 売買検証の見本", "+ Strategy sample")).on_hover_text(t("strategy() で書いた売買の決まり。チャートに置くと成績が出ます", "A strategy() script. Add it to a chart to see results")).clicked() {
+                        sample_bt = true;
+                    }
+                    if ui.button(t("＋ 新しく書く", "+ New script")).clicked() {
+                        let name = format!("{} {}", t("スクリプト", "Script"), self.s.scripts.len() + 1);
+                        self.s.scripts.push(ScriptDoc { name: name.clone(), src: format!("indicator(\"{name}\", overlay=true)\nlen = input.int(20, \"{}\")\nplot(ta.sma(close, len))\n", t("期間", "Length")) });
+                        self.script_sel = self.s.scripts.len() - 1;
+                    }
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().id_salt("slist").show(ui, |ui| {
+                        for (k, s) in self.s.scripts.iter().enumerate() {
+                            if ui.selectable_label(self.script_sel == k, &s.name).clicked() {
+                                self.script_sel = k;
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    let sel = self.script_sel;
+                    let Some(doc) = self.s.scripts.get_mut(sel) else {
+                        ui.label(t("スクリプトがありません", "No scripts"));
+                        return;
+                    };
+                    let old = doc.name.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(t("名前", "Name"));
+                        ui.add(egui::TextEdit::singleline(&mut doc.name).desired_width(240.0));
+                    });
+                    if doc.name != old && !doc.name.is_empty() {
+                        // 名前を変えたら、チャートに置いてある分も付け替える
+                        for i in self.panes.iter_mut().flat_map(|p| p.cfg.inds.iter_mut()).chain(self.s.global_inds.iter_mut()) {
+                            if i.kind == IndKind::Script(old.clone()) {
+                                i.kind = IndKind::Script(doc.name.clone());
+                            }
+                        }
+                    }
+                    let check = sumi_core::script::compile(&doc.src).and_then(|sc| sc.run(&[], &[]).map(|_| ()));
+                    egui::ScrollArea::vertical().id_salt("code").max_height(ui.available_height() - 64.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut doc.src).code_editor().desired_width(f32::INFINITY).desired_rows(20));
+                    });
+                    match &check {
+                        Ok(()) => ui.label(egui::RichText::new(t("問題なし。編集するとチャートにすぐ反映されます。", "OK. Edits apply to charts immediately.")).color(th.dim).size(11.5)),
+                        Err(e) => ui.label(egui::RichText::new(e).color(th.up).size(12.0)),
+                    };
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(check.is_ok(), egui::Button::new(t("チャートに追加", "Add to chart"))).clicked() {
+                            add = Some(doc.name.clone());
+                        }
+                        if ui.button(t("削除", "Delete")).clicked() {
+                            delete = Some(doc.name.clone());
+                        }
+                        ui.label(egui::RichText::new(t("Pine Script の指標はそのまま貼り付けられます(.pine ファイルは窓にドロップ)。ta.* / math.* / input.* / plot / hline / fill / bgcolor / plotshape", "Paste Pine Script indicators as they are, or drop a .pine file on the window. ta.* math.* input.* plot hline fill bgcolor plotshape")).color(th.dim).size(11.0));
+                    });
+                });
+            });
+        });
+        self.show_scripts = open;
+        if let Some(name) = delete {
+            self.s.scripts.retain(|d| d.name != name);
+            for p in &mut self.panes {
+                p.cfg.inds.retain(|i| i.kind != IndKind::Script(name.clone()));
+            }
+            self.s.global_inds.retain(|i| i.kind != IndKind::Script(name.clone()));
+        }
+        if let Some(name) = add {
+            self.add_ind(IndKind::Script(name));
+        }
+        if sample_bt {
+            let (name, src) = sumi_core::script::STRATEGY_EXAMPLE;
+            if !self.s.scripts.iter().any(|d| d.name == name) {
+                self.s.scripts.push(ScriptDoc { name: name.to_string(), src: src.to_string() });
+            }
+            self.script_sel = self.s.scripts.iter().position(|d| d.name == name).unwrap_or(0);
+        }
+
+        // 設定
+        let mut open = self.show_settings;
+        let mut do_pull = false;
+        let mut do_push = false;
+        egui::Window::new(t("設定", "Settings")).open(&mut open).collapsible(false).resizable(false).default_pos([300.0, 70.0]).default_width(430.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (k, name) in [t("表示", "Display"), t("同期", "Sync"), "AI", t("データ", "Data")].into_iter().enumerate() {
+                    ui.selectable_value(&mut self.settings_tab, k as u8, name);
+                }
+            });
+            ui.separator();
+            let note = |ui: &mut Ui, s: &str| {
+                ui.label(egui::RichText::new(s).color(th.dim).size(11.5));
+            };
+            match self.settings_tab {
+                0 => {
+                    egui::Grid::new("setgrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                        ui.label(t("配色", "Theme"));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.s.theme, ThemeKind::Sumi, t("墨(暗)", "Sumi (dark)"));
+                            ui.selectable_value(&mut self.s.theme, ThemeKind::Washi, t("和紙(明)", "Washi (light)"));
+                        });
+                        ui.end_row();
+                        ui.label(t("足の色", "Candle colors"));
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(!self.s.custom_candles && self.s.jp_candles, t("陽線 朱 / 陰線 藍", "Up red / down blue")).clicked() {
+                                    (self.s.custom_candles, self.s.jp_candles) = (false, true);
+                                }
+                                if ui.selectable_label(!self.s.custom_candles && !self.s.jp_candles, t("陽線 緑 / 陰線 朱", "Up green / down red")).clicked() {
+                                    (self.s.custom_candles, self.s.jp_candles) = (false, false);
+                                }
+                                if ui.selectable_label(self.s.custom_candles, t("自分で選ぶ", "Custom")).clicked() && !self.s.custom_candles {
+                                    // 今の色から選び始められるようにする
+                                    let (u, d) = (th.up, th.down);
+                                    self.s.up_rgb = [u.r(), u.g(), u.b()];
+                                    self.s.down_rgb = [d.r(), d.g(), d.b()];
+                                    self.s.custom_candles = true;
+                                }
+                            });
+                            if self.s.custom_candles {
+                                ui.horizontal(|ui| {
+                                    ui.label(t("陽線", "Up"));
+                                    ui.color_edit_button_srgb(&mut self.s.up_rgb);
+                                    ui.add_space(8.0);
+                                    ui.label(t("陰線", "Down"));
+                                    ui.color_edit_button_srgb(&mut self.s.down_rgb);
+                                });
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(t("チャートの背景", "Chart background"));
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut self.s.bg_custom, t("自分で選ぶ", "Custom")).changed() && self.s.bg_custom {
+                                self.s.bg_rgb = [th.bg.r(), th.bg.g(), th.bg.b()];
+                            }
+                            if self.s.bg_custom {
+                                ui.color_edit_button_srgb(&mut self.s.bg_rgb);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(t("表示言語", "Language"));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.s.english, false, "日本語");
+                            ui.selectable_value(&mut self.s.english, true, "English");
+                        });
+                        ui.end_row();
+                        ui.label(t("時刻の表示", "Time zone"));
+                        let mut hours = self.s.tz_min as f64 / 60.0;
+                        ui.add(egui::DragValue::new(&mut hours).range(-12.0..=14.0).speed(0.5).prefix("UTC ").custom_formatter(|v, _| format!("{v:+.1}")));
+                        self.s.tz_min = (hours * 60.0).round() as i32;
+                        ui.end_row();
+                        ui.label(t("アラートの通知先", "Alert webhook"));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.alert_webhook).desired_width(240.0).hint_text(t("鳴ったら POST するURL(Discord や自作ボットなど)。空欄でなし", "URL to POST when an alert fires; empty = off"))).on_hover_text(t("アプリを開いている間だけ届きます。ブラウザ版は相手側の設定(CORS)によっては届きません。", "Only while the app is open. In the web build the target must allow cross-origin requests."));
+                        ui.end_row();
+                        ui.label(t("株・FXの中継URL", "Stock/FX proxy URL"));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.yahoo_proxy).desired_width(240.0).hint_text(t("ブラウザ版のみ必要。空欄で直接接続", "Web build only; empty = direct")));
+                        ui.end_row();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            ui.label(t("別の窓", "Another window"));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.profile_input).desired_width(70.0));
+                                if ui.button(t("この名前で開く", "Open with this name")).on_hover_text(t("設定を別に持つ窓がもう1つ開きます(--profile 名前 と同じ)", "Opens a second window with its own settings (same as --profile NAME)")).clicked() {
+                                    let name = crate::clean_profile(&self.profile_input);
+                                    if let (false, Ok(exe)) = (name.is_empty(), std::env::current_exe()) {
+                                        let _ = std::process::Command::new(exe).args(["--profile", &name]).spawn();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    note(ui, t("指標の線の色は、チャート左上の指標名にある歯車から変えられます。描画の色は左の色見本から。", "Indicator colors: gear next to the indicator name on the chart. Drawing colors: swatches on the left."));
+                    note(ui, t("CSV(日時,始値,高値,安値,終値[,出来高])は、窓にドロップすると開けます。", "Drop a CSV (time,open,high,low,close[,volume]) onto the window to open it."));
+                    note(ui, t("暗号資産: Binance 公開データ(リアルタイム) / 株・FX・指数: Yahoo Finance(15秒ごと、取引所により遅延あり)", "Crypto: Binance public data (realtime) · Stocks/FX: Yahoo Finance (15s polling, may be delayed)"));
+                }
+                1 => {
+                    egui::Grid::new("syncgrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                        ui.label(t("サーバー", "Server"));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.sync_url).desired_width(260.0).hint_text(if cfg!(target_arch = "wasm32") { t("空欄 = いま開いているサーバー", "empty = this server") } else { "http://127.0.0.1:4174" }));
+                        ui.end_row();
+                        ui.label(t("合言葉", "Key"));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.sync_key).password(true).desired_width(260.0).hint_text(t("サーバーを --key 付きで動かした場合だけ", "only if the server runs with --key")));
+                        ui.end_row();
+                        ui.label(t("自動", "Automatic"));
+                        let mut auto = !self.s.sync_manual_only;
+                        if ui.checkbox(&mut auto, t("変えたら送り、ほかの端末の変更を受け取る", "Push my changes and pull others'")).changed() {
+                            self.s.sync_manual_only = !auto;
+                            self.sync_pulled = false;
+                            self.sync_next = 0.0;
+                        }
+                        ui.end_row();
+                        ui.label(t("手動", "Manual"));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!self.sync_busy, egui::Button::new(t("この端末 → サーバー", "This device → server"))).clicked() {
+                                do_push = true;
+                            }
+                            if ui.add_enabled(!self.sync_busy, egui::Button::new(t("サーバー → この端末", "Server → this device"))).clicked() {
+                                do_pull = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    if !self.sync_status.is_empty() {
+                        ui.label(egui::RichText::new(&self.sync_status).size(12.0));
+                    }
+                    ui.add_space(6.0);
+                    note(ui, t("同期されるもの: 画面の並び・銘柄・時間足・指標と色・銘柄リスト・描画・アラート・自作スクリプト・配色。", "Synced: layout, symbols, timeframes, indicators and colors, watchlists, drawings, alerts, scripts, theme."));
+                    note(ui, t("同期されないもの: この欄の内容と AI の APIキー(端末ごとに持ちます)。", "Not synced: this tab and the AI API key (kept per device)."));
+                    note(ui, t("置き場は自分で動かす sumi-serve です。外の会社のサーバーには送りません。2台で同時に変えた場合は、あとから送った方が残ります。", "Data lives on the sumi-serve you run yourself; nothing goes to a third party. If two devices change at once, the later push wins."));
+                }
+                3 => {
+                    // MT5 の窓を開いていなくても、今の設定を sumi-serve に聞く
+                    let now = ui.input(|i| i.time);
+                    if !self.show_mt5 && now >= self.bulk_next {
+                        self.bulk_next = now + 5.0;
+                        self.net.mt5_bulk(self.hub.mt5_url("bulk"), &self.s.sync_key, None);
+                    }
+                    ui.label(egui::RichText::new(t("MT5 の細かい足(1分・3分・5分)", "MT5 fine timeframes (1m, 3m, 5m)")).strong());
+                    match self.bulk.as_ref().and_then(|b| b["fine_full"].as_bool()) {
+                        None => note(ui, t("sumi-serve とつながると設定できます", "Available once connected to sumi-serve")),
+                        Some(cur) => {
+                            let mut on = cur;
+                            if ui.radio_value(&mut on, false, t("直近1か月だけ取る(おすすめ)", "Only the last month (recommended)")).changed()
+                                | ui.radio_value(&mut on, true, t("過去まで全部取る", "Full history")).changed()
+                            {
+                                self.net.mt5_bulk(self.hub.mt5_url(&format!("config?fine_full={}", on as u8)), &self.s.sync_key, Some(String::new()));
+                                if let Some(b) = self.bulk.as_mut() {
+                                    b["fine_full"] = on.into();
+                                }
+                            }
+                        }
+                    }
+                    note(ui, t("細かい足は1か月分あれば足りることが多く、全部取ると1銘柄で数百MB(1分足、長い通貨ペア)になります。「過去まで全部取る」にすると、MT5 の窓の「まとめて取る」にも 1・3・5分が出ます。この設定は sumi-serve に保存され、同じ sumi-serve を使う端末すべてに効きます。", "A month is usually enough; full 1-minute history can be hundreds of MB per long-history pair. With Full history, 1/3/5m also appear in the MT5 bulk download. Stored in sumi-serve, so it applies to every device using it."));
+                }
+                _ => {
+                    egui::Grid::new("aigrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                        ui.label(t("APIキー", "API key"));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.ai_key).password(true).desired_width(260.0).hint_text("sk-ant-…"));
+                        ui.end_row();
+                        ui.label(t("モデル", "Model"));
+                        let cur = net::AI_MODELS.iter().find(|m| m.0 == self.s.ai_model).map(|m| m.1).unwrap_or("?");
+                        egui::ComboBox::from_id_salt("aimodel").selected_text(cur).show_ui(ui, |ui| {
+                            for (id, name) in net::AI_MODELS {
+                                ui.selectable_value(&mut self.s.ai_model, id.to_string(), name);
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    note(ui, t("Anthropic の Claude API を、あなた自身のAPIキーで使います(料金は Anthropic からあなたに請求されます)。キーは platform.claude.com で発行できます。", "Uses Anthropic's Claude API with your own key (billed to you by Anthropic). Create a key at platform.claude.com."));
+                    note(ui, t("キーはこの端末の設定ファイルにそのまま保存され、同期では送りません。共用のパソコンでは入れないでください。", "The key is stored as plain text in this device's settings and is never synced. Do not enter it on a shared computer."));
+                    note(ui, t("質問を送るときだけ、質問文と(選んだ場合は)今のチャートの直近120本・指標の値が api.anthropic.com に送られます。", "Only when you send a question, its text and (if ticked) the last 120 bars and indicator values go to api.anthropic.com."));
+                }
+            }
+        });
+        self.show_settings = open;
+        if do_push {
+            self.sync_push();
+        }
+        if do_pull {
+            self.sync_pull(true);
+        }
+
+        // AI に聞く
+        let mut open = self.show_ai;
+        let mut send = false;
+        let mut save_script: Option<String> = None;
+        egui::Window::new(t("AI に聞く", "Ask AI")).open(&mut open).default_pos([420.0, 60.0]).default_width(400.0).default_height(500.0).show(ctx, |ui| {
+            if self.s.ai_key.trim().is_empty() {
+                ui.label(t("まず、設定の「AI」に Claude の APIキーを入れてください。", "First enter your Claude API key under Settings → AI."));
+                if ui.button(t("設定を開く", "Open settings")).clicked() {
+                    self.show_settings = true;
+                    self.settings_tab = 2;
+                }
+                return;
+            }
+            let hist_h = (ui.available_height() - 150.0).max(80.0);
+            egui::ScrollArea::vertical().id_salt("aihist").max_height(hist_h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                if self.ai_view.is_empty() && !self.ai_busy {
+                    ui.label(egui::RichText::new(t("今見ているチャートについて聞けます。例:", "Ask about the chart you are looking at. For example:")).color(th.dim).size(12.0));
+                    for q in [
+                        t("今のチャートの流れと、目立つ価格帯を教えて", "Describe the trend and the notable price levels"),
+                        t("出ている指標が今どういう状態か説明して", "Explain what the indicators on the chart show now"),
+                        t("20EMAと200EMAの間を塗る指標スクリプトを書いて", "Write an indicator script that fills between EMA 20 and EMA 200"),
+                    ] {
+                        if ui.link(q).clicked() {
+                            self.ai_input = q.to_string();
+                        }
+                    }
+                }
+                for (mine, text) in &self.ai_view {
+                    ui.add_space(4.0);
+                    if *mine {
+                        egui::Frame::new().fill(th.raised).inner_margin(6.0).corner_radius(2.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(text).size(12.5));
+                        });
+                    } else {
+                        ui.add(egui::Label::new(egui::RichText::new(text).size(12.5)).selectable(true).wrap());
+                        if let Some(code) = net::first_code_block(text) {
+                            if ui.button(t("このスクリプトを保存して開く", "Save this script and open it")).clicked() {
+                                save_script = Some(code);
+                            }
+                        }
+                    }
+                }
+                if self.ai_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(t("考えています…", "Thinking…")).color(th.dim).size(12.0));
+                    });
+                }
+                if let Some(e) = &self.ai_err {
+                    ui.label(egui::RichText::new(e).color(th.up).size(12.0));
+                }
+            });
+            ui.separator();
+            let edit = ui.add(egui::TextEdit::multiline(&mut self.ai_input).desired_width(f32::INFINITY).desired_rows(3).hint_text(t("質問を書く(Ctrl/⌘ + Enter で送信)", "Type a question (Ctrl/⌘ + Enter to send)")));
+            if edit.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+                send = true;
+            }
+            ui.checkbox(&mut self.ai_attach, t("今のチャートのデータを添える(直近120本と指標の値)", "Attach chart data (last 120 bars and indicator values)"));
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.ai_busy && !self.ai_input.trim().is_empty(), egui::Button::new(t("送信", "Send"))).clicked() {
+                    send = true;
+                }
+                if ui.add_enabled(!self.ai_busy && !self.ai_view.is_empty(), egui::Button::new(t("会話を消す", "Clear"))).clicked() {
+                    self.ai_view.clear();
+                    self.ai_msgs.clear();
+                    self.ai_err = None;
+                }
+                ui.label(egui::RichText::new(t("投資の助言ではありません", "Not investment advice")).color(th.dim).size(11.0));
+            });
+        });
+        self.show_ai = open;
+        if send {
+            self.ai_send();
+        }
+        if let Some(code) = save_script {
+            let name = format!("{} {}", t("AIスクリプト", "AI script"), self.s.scripts.len() + 1);
+            self.s.scripts.push(ScriptDoc { name, src: code });
+            self.script_sel = self.s.scripts.len() - 1;
+            self.show_scripts = true;
+        }
+
+        // 選択中の描画
+        if let Some((sym, k)) = self.selected.clone() {
+            if let Some(d) = self.s.drawings.get_mut(&sym).and_then(|l| l.get_mut(k)) {
+                let mut delete = false;
+                egui::Area::new(egui::Id::unique("drawprops")).anchor(Align2::CENTER_BOTTOM, [0.0, -34.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(d.kind.name()).size(12.0));
+                            if d.kind == Tool::Text {
+                                ui.add(egui::TextEdit::singleline(&mut d.text).desired_width(160.0));
+                            }
+                            ui.add(egui::DragValue::new(&mut d.width).range(0.5..=6.0).speed(0.1).prefix(t("太さ ", "w ")));
+                            if ui.button(t("消す", "Delete")).clicked() {
+                                delete = true;
+                            }
+                        });
+                    });
+                });
+                if delete {
+                    self.s.drawings.get_mut(&sym).map(|l| l.remove(k));
+                    self.selected = None;
+                }
+            } else {
+                self.selected = None;
+            }
+        }
+    }
+
+    // ───────────── スクリーナー ─────────────
+    /// 分類ごと・時間足ごとに、MT5 にある足を最古までまとめて取り寄せる
+    fn bulk_ui(&mut self, ui: &mut Ui, th: &Theme, now: f64) {
+        const TFS: [(&str, &str, f64); 11] = [
+            // MT5 の名前、表示、1銘柄あたりのおよその大きさ(MB、FX で 1970 年代からある場合)
+            ("M1", "1分", 700.0), ("M3", "3分", 240.0), ("M5", "5分", 145.0), ("M15", "15分", 50.0), ("M30", "30分", 25.0),
+            ("H1", "1時間", 12.0), ("H2", "2時間", 6.0), ("H4", "4時間", 3.0), ("D1", "日", 0.7), ("W1", "週", 0.15), ("MN1", "月", 0.04),
+        ];
+        let running = self.bulk.as_ref().is_some_and(|b| b["left"].as_u64().unwrap_or(0) > 0);
+        if now >= self.bulk_next {
+            self.bulk_next = now + if running { 2.0 } else { 6.0 };
+            self.net.mt5_bulk(self.hub.mt5_url("bulk"), &self.s.sync_key, None);
+        }
+        egui::CollapsingHeader::new(t("全銘柄の過去データをまとめて取る", "Download all history in bulk")).default_open(true).show(ui, |ui| {
+            if let Some(b) = self.bulk.clone().filter(|_| running) {
+                let (total, done) = (b["total"].as_u64().unwrap_or(0), b["done"].as_u64().unwrap_or(0));
+                ui.add(egui::ProgressBar::new(if total > 0 { done as f32 / total as f32 } else { 0.0 }).desired_width(360.0).text(format!("{done} / {total}")));
+                for a in b["active"].as_array().into_iter().flatten() {
+                    let name = TFS.iter().find(|x| a[1] == x.0).map(|x| x.1).unwrap_or("");
+                    ui.label(egui::RichText::new(format!("{} {} {}  {} {}", t("取得中", "Fetching"), a[0].as_str().unwrap_or(""), name, a[2].as_u64().unwrap_or(0), t("本", "bars"))).size(12.0));
+                }
+                if b["ea"] != true {
+                    ui.label(egui::RichText::new(t("MT5 が動いていないので止まっています。MT5 を開くと続きから進みます。", "Paused: MT5 is not running. It resumes when MT5 opens.")).color(th.down).size(11.5));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{} {:.1} GB", t("保存済み", "Stored"), b["disk"].as_f64().unwrap_or(0.0) / 1e9)).color(th.dim).size(11.5));
+                    let nf = b["nfailed"].as_u64().unwrap_or(0);
+                    if nf > 0 {
+                        let list: Vec<&str> = b["failed"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+                        ui.label(egui::RichText::new(format!("{} {nf}", t("取れなかったもの", "Failed"))).color(th.down).size(11.5)).on_hover_text(list.join("\n"));
+                        if ui.small_button(t("もう一度", "Retry")).clicked() {
+                            self.net.mt5_bulk(self.hub.mt5_url("bulk?retry=1"), &self.s.sync_key, Some(String::new()));
+                        }
+                    }
+                    if ui.button(t("止める", "Stop")).clicked() {
+                        self.net.mt5_bulk(self.hub.mt5_url("bulk?stop=1"), &self.s.sync_key, Some(String::new()));
+                    }
+                });
+                ui.label(egui::RichText::new(t("MT5 が業者から履歴を取り寄せながら進むので、数時間かかることがあります。閉じても sumi-serve と MT5 が動いていれば続きます(起動し直しても続きから)。", "MT5 downloads history from the broker as it goes, so this can take hours. It continues while sumi-serve and MT5 run, and resumes after a restart.")).color(th.dim).size(11.0));
+                ui.separator();
+                ui.label(egui::RichText::new(t("取得中のまま、ほかの分類や銘柄を足せます", "You can add more groups or symbols while it runs")).size(12.0));
+            }
+            let fine_full = self.bulk.as_ref().is_some_and(|b| b["fine_full"] == true);
+            // 分類ごとの銘柄の数(Forex、Metals…)
+            let mut groups: Vec<(String, usize)> = Vec::new();
+            for s in &self.mt5_syms {
+                let g = s[2].split('\\').next().unwrap_or("").to_string();
+                match groups.iter_mut().find(|x| x.0 == g) {
+                    Some(x) => x.1 += 1,
+                    None => groups.push((g, 1)),
+                }
+            }
+            if groups.is_empty() {
+                ui.label(egui::RichText::new(t("MT5 とつながると選べます", "Available once MT5 is connected")).color(th.dim));
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("分類", "Groups"));
+                for (g, n) in &groups {
+                    let mut on = self.bulk_groups.contains(g);
+                    // 何千銘柄もある分類(米国株など)は、開いた時に取る
+                    let many = *n > 1000;
+                    let r = ui.add_enabled(!many, egui::Checkbox::new(&mut on, format!("{} ({n})", if g.is_empty() { "-" } else { g })));
+                    if many {
+                        r.on_disabled_hover_text(t("銘柄が多すぎるので一括では取りません。開いた銘柄・リストの銘柄は自動で取ります", "Too many symbols for bulk; symbols you open or list are fetched automatically"));
+                    } else if r.changed() {
+                        if on { self.bulk_groups.push(g.clone()) } else { self.bulk_groups.retain(|x| x != g) }
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("時間足", "Timeframes"));
+                for (i, tf) in TFS.iter().enumerate() {
+                    if fine_full || i >= 3 {
+                        ui.checkbox(&mut self.bulk_tfs[i], tf.1);
+                    }
+                }
+                if ui.small_button(t("全部", "All")).clicked() {
+                    self.bulk_tfs = [true; 11];
+                }
+            });
+            if !fine_full {
+                self.bulk_tfs[..3].fill(false);
+                ui.label(egui::RichText::new(t("1・3・5分足は直近1か月だけ取る設定です(設定 → データ で変えられます)", "1/3/5m keep only the last month (change in Settings → Data)")).color(th.dim).size(11.0));
+            }
+            ui.horizontal(|ui| {
+                ui.label(t("銘柄を指定", "Symbols"));
+                ui.add(egui::TextEdit::singleline(&mut self.bulk_extra).desired_width(300.0).hint_text(t("カンマ区切り(例: LMT, RTX, XOM, CVX)", "comma separated (e.g. LMT, RTX, XOM)")));
+            });
+            let mut syms: Vec<String> = self.mt5_syms.iter().filter(|s| self.bulk_groups.iter().any(|g| s[2].split('\\').next() == Some(g.as_str()))).map(|s| s[0].clone()).collect();
+            let mut unknown: Vec<&str> = Vec::new();
+            for w in self.bulk_extra.split([',', ' ', '、', '\n']).map(str::trim).filter(|w| !w.is_empty()) {
+                match self.mt5_syms.iter().find(|s| s[0].eq_ignore_ascii_case(w)) {
+                    Some(s) if !syms.contains(&s[0]) => syms.push(s[0].clone()),
+                    Some(_) => {}
+                    None => unknown.push(w),
+                }
+            }
+            if !unknown.is_empty() {
+                ui.label(egui::RichText::new(format!("{}: {}", t("MT5 に無い銘柄", "Not in MT5"), unknown.join(", "))).color(th.down).size(11.0));
+            }
+            let tfs: Vec<&str> = TFS.iter().zip(self.bulk_tfs).filter(|x| x.1).map(|x| x.0 .0).collect();
+            let mb: f64 = TFS.iter().zip(self.bulk_tfs).filter(|x| x.1).map(|x| x.0 .2).sum::<f64>() * syms.len() as f64;
+            ui.label(egui::RichText::new(format!(
+                "{} {} × {} {} = {} {}  ·  {} {:.0} GB",
+                syms.len(), t("銘柄", "symbols"), tfs.len(), t("時間足", "timeframes"), syms.len() * tfs.len(), t("本のチャート", "series"),
+                t("保存の大きさは多くても約", "disk at most about"), (mb / 1000.0).max(0.1)
+            )).size(12.0));
+            ui.label(egui::RichText::new(t("このほか MT5 自身も、業者から取り寄せた1分足の履歴を持ちます(長い通貨ペアで1つ数百MB)。", "MT5 also keeps the minute history it downloads (a few hundred MB per long-history pair).")).color(th.dim).size(11.0));
+            let ok = !syms.is_empty() && !tfs.is_empty() && self.mt5_ea;
+            let r = ui.add_enabled(ok, egui::Button::new(if running { t("追加する", "Add") } else { t("取り始める", "Start") }));
+            if r.clicked() {
+                // 取得中なら今の分は止めずに足す(同じものは飛ばす)
+                self.net.mt5_bulk(self.hub.mt5_url(&format!("bulk?tfs={}&add=1", tfs.join(","))), &self.s.sync_key, Some(syms.join("\n")));
+                self.bulk_next = now + 1.0;
+            }
+            if !self.mt5_ea {
+                ui.label(egui::RichText::new(t("MT5 で SumiBridge が動いていると始められます", "Start once SumiBridge runs in MT5")).color(th.dim).size(11.0));
+            }
+        });
+    }
+
+    /// MT5 とのつなぎ方と、MT5 にある銘柄の一覧
+    fn mt5_window(&mut self, ctx: &egui::Context, th: &Theme, now: f64) {
+        // 入力した銘柄を MT5 優先で探す設定のときは、窓を閉じていても一覧をときどき取り直す
+        let every = if self.show_mt5 { 3.0 } else { 60.0 };
+        if (self.show_mt5 || self.s.mt5_pref) && now >= self.mt5_next {
+            self.mt5_next = now + every;
+            self.net.mt5_symbols(self.hub.mt5_url("symbols"), &self.s.sync_key);
+        }
+        if !self.show_mt5 {
+            return;
+        }
+        let (mut open, mut pick, mut add): (bool, Option<String>, Option<String>) = (true, None, None);
+        egui::Window::new("MetaTrader 5").open(&mut open).default_pos([180.0, 70.0]).default_width(560.0).default_height(520.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let (col, txt) = match (&self.mt5_err, self.mt5_ea) {
+                    (Some(_), _) => (th.down, t("sumi-serve につながりません", "Cannot reach sumi-serve")),
+                    (None, true) => (th.accent, t("MT5 とつながっています", "Connected to MT5")),
+                    (None, false) => (th.dim, t("MT5 からの連絡がありません(SumiBridge が動いていません)", "No contact from MT5 (SumiBridge is not running)")),
+                };
+                ui.label(egui::RichText::new("●").color(col));
+                ui.label(txt);
+                if !self.mt5_syms.is_empty() {
+                    ui.label(egui::RichText::new(format!("{} {}", self.mt5_syms.len(), t("銘柄", "symbols"))).color(th.dim).size(11.5));
+                }
+            });
+            if let Some(e) = &self.mt5_err {
+                ui.label(egui::RichText::new(e).color(th.dim).size(11.0));
+            }
+            egui::CollapsingHeader::new(t("つなぎ方(最初の1回だけ)", "Setup (once)")).default_open(!self.mt5_ea).show(ui, |ui| {
+                for (k, line) in [
+                    t("sumi-serve を動かしておく(ブラウザ版を開いているなら動いています)。SumiBridge は sumi-serve が MT5 に自動で入れます", "Keep sumi-serve running (it is, if you opened the web version). It installs SumiBridge into MT5 by itself"),
+                    t("MT5 のナビゲーター「エキスパートアドバイザ」にある SumiBridge を、どれか1つのチャートに置く(売買も通信もしません。次回からは自動で動きます)", "In MT5, drag SumiBridge from Navigator → Expert Advisors onto any one chart (it never trades or connects out; it then starts with MT5)"),
+                    t("古い足まで全部ほしいときは「ツール → オプション → チャート」の「チャートの最大バー数」を Unlimited にする", "For full history set Tools → Options → Charts → Max bars in chart to Unlimited"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    ui.label(egui::RichText::new(format!("{}. {line}", k + 1)).size(12.0));
+                }
+            });
+            ui.checkbox(&mut self.s.mt5_pref, t("銘柄を入力したとき、MT5 にある銘柄は MT5 から取る", "When typing a symbol, use MT5 if MT5 has it"));
+            // いま Yahoo / Binance から取っている銘柄のうち、MT5 に同じ名前があるもの
+            let conv = self.mt5_convertible();
+            if !conv.is_empty() {
+                let names: Vec<String> = conv.iter().map(|(a, b)| format!("{} → {}", data::display(a), data::display(b))).collect();
+                if ui.button(format!("{} {} {}", t("リストと画面の", "Switch"), conv.len(), t("銘柄を MT5 のデータに切り替える", "symbols in lists and charts to MT5"))).on_hover_text(names.join("\n")).clicked() {
+                    self.mt5_convert(&conv);
+                }
+            }
+            ui.label(egui::RichText::new(t("リストに入れた MT5 の銘柄は、開かなくても裏で過去の足まで取り寄せておきます。", "MT5 symbols in your lists are fetched in the background, history included, even before you open them.")).color(th.dim).size(11.0));
+            self.bulk_ui(ui, th, now);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(t("絞り込み", "Filter"));
+                ui.add(egui::TextEdit::singleline(&mut self.mt5_filter).desired_width(220.0).hint_text(t("名前・説明・分類(例: JPY、Stock、Nikkei)", "name, description, group")));
+            });
+            let f = self.mt5_filter.to_lowercase();
+            let rows: Vec<&[String; 3]> = self.mt5_syms.iter().filter(|s| f.is_empty() || s.iter().any(|x| x.to_lowercase().contains(&f))).collect();
+            if rows.is_empty() {
+                ui.label(egui::RichText::new(if self.mt5_syms.is_empty() { t("MT5 とつながると、ここに MT5 の全銘柄(FX・株・指数・商品など)が並びます。", "Once connected, every MT5 symbol (FX, stocks, indices, commodities…) is listed here.") } else { t("当てはまる銘柄がありません", "No matching symbols") }).color(th.dim));
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt("mt5_syms").auto_shrink([false, false]).show_rows(ui, 20.0, rows.len(), |ui, range| {
+                for s in &rows[range] {
+                    ui.horizontal(|ui| {
+                        if ui.small_button(t("開く", "Open")).clicked() {
+                            pick = Some(s[0].clone());
+                        }
+                        if ui.small_button("＋").on_hover_text(t("リストに追加", "Add to watchlist")).clicked() {
+                            add = Some(s[0].clone());
+                        }
+                        ui.label(egui::RichText::new(&s[0]).monospace());
+                        ui.label(egui::RichText::new(&s[1]).size(11.5));
+                        ui.label(egui::RichText::new(&s[2]).color(th.dim).size(11.0));
+                    });
+                }
+            });
+        });
+        self.show_mt5 = open;
+        if let Some(name) = pick {
+            self.set_symbol(&format!("MT5:{name}"));
+        }
+        if let Some(name) = add {
+            self.add_to_list(self.s.list_sel, vec![format!("MT5:{name}")]);
+        }
+    }
+
+    /// ストラテジー(売買の決まり)を過去の足に当てはめた結果
+    fn backtest(&mut self, ctx: &egui::Context, th: &Theme) {
+        if !self.show_bt {
+            return;
+        }
+        let pi = self.s.active.min(self.panes.len() - 1);
+        let uids: Vec<u64> = self.s.global_inds.iter().chain(self.panes[pi].cfg.inds.iter()).map(|i| i.uid).collect();
+        let found: Vec<(String, sumi_core::script::Backtest)> = uids.iter().filter_map(|u| self.panes[pi].cache.get(u)).filter_map(|c| c.backtest.clone().map(|b| (c.name.clone(), b))).collect();
+        let key = (self.panes[pi].cfg.symbol.clone(), self.panes[pi].cfg.tf);
+        let tz = self.s.tz_min;
+        let (mut open, mut more, mut sample) = (true, false, false);
+        egui::Window::new(t("ストラテジー検証", "Strategy tester")).open(&mut open).default_pos([150.0, 80.0]).default_width(640.0).default_height(540.0).show(ctx, |ui| {
+            if found.is_empty() {
+                ui.label(t("このチャートには、売買の決まり(ストラテジー)がまだ置かれていません。", "No strategy is on this chart yet."));
+                ui.label(egui::RichText::new(t("スクリプトの1行目を indicator(...) の代わりに strategy(...) と書き、strategy.entry / strategy.close / strategy.exit で売買を指示すると、過去の値動きでの成績がここに出ます。", "Start a script with strategy(...) instead of indicator(...), then place orders with strategy.entry / strategy.close / strategy.exit. Results on past bars appear here.")).color(th.dim).size(12.0));
+                ui.add_space(6.0);
+                if ui.button(t("＋ 見本(MAクロス売買)を置いてみる", "+ Try the sample (MA cross)")).clicked() {
+                    sample = true;
+                }
+                return;
+            }
+            self.bt_sel = self.bt_sel.min(found.len() - 1);
+            if found.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    for (k, (name, _)) in found.iter().enumerate() {
+                        if ui.selectable_label(self.bt_sel == k, name).clicked() {
+                            self.bt_sel = k;
+                        }
+                    }
+                });
+            }
+            let (name, bt) = &found[self.bt_sel];
+            let st = bt.stats();
+            let tone = |v: f64| if v >= 0.0 { th.up } else { th.down };
+            let money = |v: f64| format!("{}{}", if v < 0.0 { "-" } else { "+" }, fmt_price(v.abs()));
+            let n = bt.equity.len();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("{:+.2}%", st.net_pct)).size(28.0).strong().color(tone(st.net_pct)));
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(format!("{name} — {} {}", key.0, key.1.label())).strong());
+                    ui.label(egui::RichText::new(format!("{} 〜 {} ・ {} {}", sumi_core::timefmt::fmt_full(bt.t0, tz), sumi_core::timefmt::fmt_full(bt.t1, tz), n, t("本の足", "bars"))).color(th.dim).size(11.5));
+                });
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("bt_stats").num_columns(6).spacing([14.0, 5.0]).show(ui, |ui| {
+                let cell = |ui: &mut Ui, k: &str, v: String, c: Color32| {
+                    ui.label(egui::RichText::new(k).color(th.dim).size(11.5));
+                    ui.label(egui::RichText::new(v).color(c).monospace());
+                };
+                cell(ui, t("純損益", "Net profit"), money(st.net), tone(st.net));
+                cell(ui, t("売買の回数", "Trades"), format!("{}", st.trades), th.text);
+                cell(ui, t("勝率", "Win rate"), if st.trades > 0 { format!("{:.1}% ({}/{})", st.win_rate, st.wins, st.trades) } else { "—".into() }, th.text);
+                ui.end_row();
+                cell(ui, t("持ち続けた場合", "Buy & hold"), format!("{:+.2}%", bt.buy_hold_pct), tone(bt.buy_hold_pct));
+                cell(ui, t("最大の下落", "Max drawdown"), format!("-{:.2}%", st.max_dd_pct), th.text);
+                cell(ui, t("利益÷損失", "Profit factor"), if st.profit_factor.is_finite() { format!("{:.2}", st.profit_factor) } else { "∞".into() }, th.text);
+                ui.end_row();
+                let pc = |v: f64| if v.is_finite() { format!("{v:+.2}%") } else { "—".into() };
+                cell(ui, t("1回あたり平均", "Avg trade"), if st.trades > 0 { pc(st.avg_pct) } else { "—".into() }, th.text);
+                cell(ui, t("最良の1回", "Best trade"), pc(st.best_pct), th.text);
+                cell(ui, t("最悪の1回", "Worst trade"), pc(st.worst_pct), th.text);
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+
+            // 資産の推移(太線)と、買って持ち続けた場合(細線)
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("━ この売買の資産", "━ Strategy equity")).color(th.accent).size(11.0));
+                ui.label(egui::RichText::new(t("─ 買って持ち続けた場合", "─ Buy & hold")).color(th.dim).size(11.0));
+                ui.label(egui::RichText::new(t("横線は元手", "flat line = starting capital")).color(th.dim).size(11.0));
+            });
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 2.0, th.bg);
+            if n > 1 {
+                let (mut lo, mut hi) = (bt.initial, bt.initial);
+                for v in bt.equity.iter().chain(&bt.hold).filter(|v| v.is_finite()) {
+                    lo = lo.min(*v);
+                    hi = hi.max(*v);
+                }
+                let span = (hi - lo).max(bt.initial.abs() * 1e-9).max(1e-12);
+                let inner = rect.shrink2(vec2(6.0, 10.0));
+                let at = |i: usize, v: f64| pos2(inner.left() + inner.width() * i as f32 / (n - 1) as f32, inner.bottom() - ((v - lo) / span) as f32 * inner.height());
+                let y0 = at(0, bt.initial).y;
+                p.line_segment([pos2(rect.left(), y0), pos2(rect.right(), y0)], Stroke::new(1.0, th.line));
+                let step = (n / (inner.width().max(1.0) as usize * 2).max(1)).max(1);
+                let path = |vals: &[f64]| -> Vec<Pos2> { (0..n).step_by(step).chain(std::iter::once(n - 1)).filter(|i| vals[*i].is_finite()).map(|i| at(i, vals[i])).collect() };
+                p.add(egui::Shape::line(path(&bt.hold), Stroke::new(1.0, th.dim)));
+                p.add(egui::Shape::line(path(&bt.equity), Stroke::new(1.8, th.accent)));
+                // 売買した場所を、資産の線の上に小さく打つ
+                if bt.trades.len() <= 400 {
+                    for tr in bt.trades.iter().filter(|x| !x.open) {
+                        p.circle_filled(at(tr.exit_i, bt.equity[tr.exit_i]), 2.0, tone(tr.pnl));
+                    }
+                }
+                if let Some(pos) = resp.hover_pos() {
+                    let i = (((pos.x - inner.left()) / inner.width()).clamp(0.0, 1.0) * (n - 1) as f32).round() as usize;
+                    let q = at(i, bt.equity[i]);
+                    p.line_segment([pos2(q.x, rect.top()), pos2(q.x, rect.bottom())], Stroke::new(1.0, th.line));
+                    p.circle_filled(q, 3.0, th.accent);
+                    let g = p.layout_no_wrap(format!("{} {}   {} {}", t("資産", "Equity"), fmt_price(bt.equity[i]), t("持ち続け", "Hold"), fmt_price(bt.hold[i])), egui::FontId::monospace(11.0), th.text);
+                    let at_left = q.x > rect.center().x;
+                    let tp = pos2(if at_left { rect.left() + 8.0 } else { rect.right() - 8.0 - g.size().x }, rect.top() + 5.0);
+                    p.rect_filled(Rect::from_min_size(tp - vec2(4.0, 2.0), g.size() + vec2(8.0, 4.0)), 2.0, th.panel);
+                    p.galley(tp, g, th.text);
+                }
+            }
+            ui.add_space(6.0);
+
+            // 売買の一覧(新しい順)
+            let note_h = 44.0;
+            egui::ScrollArea::vertical().id_salt("bt_trades").max_height((ui.available_height() - note_h).max(90.0)).auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("bt_list").num_columns(7).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                    for h in ["#", t("向き", "Side"), t("建てた日時", "Entry"), t("建値", "Price"), t("手じまい", "Exit"), t("値", "Price"), t("損益", "P/L")] {
+                        ui.label(egui::RichText::new(h).color(th.dim).size(11.0));
+                    }
+                    ui.end_row();
+                    for (k, tr) in bt.trades.iter().enumerate().rev().take(500) {
+                        ui.label(egui::RichText::new(format!("{}", k + 1)).color(th.dim).size(11.5));
+                        ui.label(egui::RichText::new(if tr.long { t("買い", "Long") } else { t("売り", "Short") }).size(11.5));
+                        ui.label(egui::RichText::new(sumi_core::timefmt::fmt_full(tr.entry_t, tz)).monospace().size(11.0));
+                        ui.label(egui::RichText::new(fmt_price(tr.entry)).monospace().size(11.0));
+                        if tr.open {
+                            ui.label(egui::RichText::new(t("保有中(いまの値で評価)", "open (marked to last)")).color(th.dim).size(11.0));
+                        } else {
+                            ui.label(egui::RichText::new(sumi_core::timefmt::fmt_full(tr.exit_t, tz)).monospace().size(11.0));
+                        }
+                        ui.label(egui::RichText::new(fmt_price(tr.exit)).monospace().size(11.0));
+                        ui.label(egui::RichText::new(format!("{} ({:+.2}%)", money(tr.pnl), tr.pct)).monospace().size(11.0).color(tone(tr.pnl)));
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.button(t("過去をもっと読み込む", "Load more history")).on_hover_text(t("読み込んである足だけで計算しています。足を増やすと検証の期間が延びます", "Results use the loaded bars only. Loading more extends the test period")).clicked() {
+                    more = true;
+                }
+                ui.label(egui::RichText::new(t("注文は次の足の始値で約定。過去の成績は、これからの成績を約束しません。", "Orders fill at the next bar's open. Past results do not predict future results.")).color(th.dim).size(11.0));
+            });
+        });
+        self.show_bt = open;
+        if more {
+            self.hub.load_more(&key);
+        }
+        if sample {
+            self.add_strategy_sample();
+        }
+    }
+
+    fn add_strategy_sample(&mut self) {
+        let (name, src) = sumi_core::script::STRATEGY_EXAMPLE;
+        if !self.s.scripts.iter().any(|d| d.name == name) {
+            self.s.scripts.push(ScriptDoc { name: name.to_string(), src: src.to_string() });
+        }
+        self.script_sel = self.s.scripts.iter().position(|d| d.name == name).unwrap_or(0);
+        self.add_ind(IndKind::Script(name.to_string()));
+    }
+
+    fn screener(&mut self, ctx: &egui::Context, th: &Theme, now: f64) {
+        if !self.show_screener {
+            return;
+        }
+        let tf = self.active().cfg.tf;
+        let mut syms: Vec<String> = Vec::new();
+        for l in self.s.lists.iter().enumerate().filter(|(k, _)| self.scr_all || *k == self.s.list_sel).map(|(_, l)| l) {
+            for s in &l.symbols {
+                if !syms.contains(s) {
+                    syms.push(s.clone());
+                }
+            }
+        }
+        // [現在値, 騰落%, RSI14, 20MAとの差%, 200MAとの差%, 出来高の倍率]
+        let mut rows: Vec<(String, Option<[f64; 6]>)> = Vec::new();
+        for s in syms.iter().take(60) {
+            let key = (s.clone(), tf);
+            self.hub.ensure(&key, now);
+            let Some(f) = self.hub.feeds.get(&key).filter(|f| f.bars.len() > 2) else {
+                rows.push((s.clone(), None));
+                continue;
+            };
+            let ck = format!("{s}|{}", tf.label());
+            if self.scr_cache.get(&ck).map(|c| c.0) != Some(f.version) {
+                let c: Vec<f64> = f.bars.iter().map(|b| b.c).collect();
+                let v: Vec<f64> = f.bars.iter().map(|b| b.v).collect();
+                let n = c.len();
+                let last = |x: Vec<f64>| x.last().copied().unwrap_or(f64::NAN);
+                let (m20, m200, v20) = (last(sumi_core::ta::sma(&c, 20)), last(sumi_core::ta::sma(&c, 200)), last(sumi_core::ta::sma(&v, 20)));
+                let row = [c[n - 1], 100.0 * (c[n - 1] / c[n - 2] - 1.0), last(sumi_core::ta::rsi(&c, 14)), 100.0 * (c[n - 1] / m20 - 1.0), 100.0 * (c[n - 1] / m200 - 1.0), if v20 > 0.0 { v[n - 1] / v20 } else { f64::NAN }];
+                self.scr_cache.insert(ck.clone(), (f.version, row));
+            }
+            rows.push((s.clone(), self.scr_cache.get(&ck).map(|c| c.1)));
+        }
+        rows.retain(|(_, r)| match (self.scr_filter, r) {
+            (0, _) => true,
+            (_, None) => false,
+            (1, Some(r)) => r[2] <= 30.0,
+            (2, Some(r)) => r[2] >= 70.0,
+            (3, Some(r)) => r[4] > 0.0,
+            (_, Some(r)) => r[4] < 0.0,
+        });
+        let (col, desc) = self.scr_sort;
+        rows.sort_by(|a, b| {
+            let v = |r: &Option<[f64; 6]>| r.map(|r| r[col]).filter(|x| x.is_finite());
+            match (v(&a.1), v(&b.1)) {
+                (Some(x), Some(y)) => if desc { y.total_cmp(&x) } else { x.total_cmp(&y) },
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            }
+        });
+        let mut open = true;
+        let mut pick = None;
+        egui::Window::new(format!("{}  ·  {}", t("スクリーナー", "Screener"), tf.label())).open(&mut open).default_pos([180.0, 90.0]).default_width(560.0).default_height(360.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (k, name) in [t("すべて", "All"), t("RSI 30以下", "RSI ≤ 30"), t("RSI 70以上", "RSI ≥ 70"), t("200MAより上", "Above MA200"), t("200MAより下", "Below MA200")].into_iter().enumerate() {
+                    ui.selectable_value(&mut self.scr_filter, k as u8, name);
+                }
+                ui.checkbox(&mut self.scr_all, t("全リスト", "All lists"));
+            });
+            ui.label(egui::RichText::new(t("いま選んでいる時間足で計算します。見出しを押すと並べ替え、行を押すとその銘柄を開きます。", "Computed on the current timeframe. Click a header to sort, a row to open the symbol.")).color(th.dim).size(11.0));
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("scr").num_columns(7).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+                    ui.label(egui::RichText::new(t("銘柄", "Symbol")).color(th.dim).size(11.5));
+                    for (k, h) in [t("現在値", "Last"), t("騰落%", "Chg %"), "RSI 14", t("20MA差%", "vs MA20 %"), t("200MA差%", "vs MA200 %"), t("出来高倍率", "Vol ×")].into_iter().enumerate() {
+                        let mark = if self.scr_sort.0 == k { if self.scr_sort.1 { " ▼" } else { " ▲" } } else { "" };
+                        if ui.add(egui::Label::new(egui::RichText::new(format!("{h}{mark}")).color(if mark.is_empty() { th.dim } else { th.text }).size(11.5)).sense(Sense::click())).clicked() {
+                            self.scr_sort = if self.scr_sort.0 == k { (k, !self.scr_sort.1) } else { (k, true) };
+                        }
+                    }
+                    ui.end_row();
+                    for (sym, r) in &rows {
+                        if ui.link(data::display(sym)).clicked() {
+                            pick = Some(sym.clone());
+                        }
+                        match r {
+                            None => {
+                                ui.label(egui::RichText::new(t("読み込み中…", "loading…")).color(th.dim).size(11.5));
+                            }
+                            Some(r) => {
+                                let num = |ui: &mut Ui, s: String, c: Color32| {
+                                    ui.label(egui::RichText::new(s).monospace().size(11.5).color(c));
+                                };
+                                let pm = |v: f64| if v >= 0.0 { th.up } else { th.down };
+                                let f2 = |v: f64| if v.is_finite() { format!("{v:+.2}") } else { "—".into() };
+                                num(ui, fmt_price(r[0]), th.text);
+                                num(ui, f2(r[1]), pm(r[1]));
+                                num(ui, if r[2].is_finite() { format!("{:.1}", r[2]) } else { "—".into() }, if r[2] >= 70.0 { th.up } else if r[2] <= 30.0 { th.down } else { th.text });
+                                num(ui, f2(r[3]), pm(r[3]));
+                                num(ui, f2(r[4]), pm(r[4]));
+                                num(ui, if r[5].is_finite() { format!("{:.2}", r[5]) } else { "—".into() }, if r[5] >= 2.0 { th.accent } else { th.text });
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+                if rows.is_empty() {
+                    ui.label(egui::RichText::new(t("条件に合う銘柄はありません。", "No symbols match.")).color(th.dim).size(12.0));
+                }
+            });
+        });
+        self.show_screener = open;
+        if let Some(s) = pick {
+            self.set_symbol(&s);
+        }
+    }
+
+    /// リプレイの操作バー(上の中央)と、再生中の送り
+    fn replay_tick(&mut self, ctx: &egui::Context, th: &Theme, now: f64) {
+        if self.replay.is_none() {
+            return;
+        }
+        let tz = self.s.tz_min;
+        let p = self.active();
+        let key = (p.cfg.symbol.clone(), p.cfg.tf);
+        let times: Vec<i64> = self.hub.feeds.get(&key).map(|f| f.bars.iter().map(|b| b.t).collect()).unwrap_or_default();
+        let Some(rp) = &mut self.replay else { return };
+        // いまの画面の足を1本ずつ進む・戻る
+        let step = |cut: i64, fwd: bool| -> i64 {
+            let k = times.partition_point(|t| *t <= cut);
+            if fwd { times.get(k).copied().unwrap_or(cut) } else if k >= 2 { times[k - 2] } else { cut }
+        };
+        let at_end = times.last().is_none_or(|l| rp.cut >= *l);
+        if rp.playing {
+            if at_end {
+                rp.playing = false;
+            } else if now >= rp.next {
+                rp.cut = step(rp.cut, true);
+                rp.next = now + 1.0 / rp.speed as f64;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        let mut stop = false;
+        egui::Area::new(egui::Id::unique("replaybar")).anchor(Align2::CENTER_TOP, [0.0, 44.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).stroke(Stroke::new(1.0, th.accent)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("リプレイ", "Replay")).color(th.accent).size(12.0));
+                    if ui.button("−1").on_hover_text(t("1本戻る", "Back one bar")).clicked() {
+                        rp.cut = step(rp.cut, false);
+                        rp.playing = false;
+                    }
+                    if ui.button(if rp.playing { t("止める", "Pause") } else { t("再生", "Play") }).clicked() {
+                        rp.playing = !rp.playing && !at_end;
+                        rp.next = now;
+                    }
+                    if ui.button("+1").on_hover_text(t("1本進む", "Forward one bar")).clicked() {
+                        rp.cut = step(rp.cut, true);
+                        rp.playing = false;
+                    }
+                    for sp in [1.0, 2.0, 5.0, 10.0] {
+                        ui.selectable_value(&mut rp.speed, sp, format!("{sp}x"));
+                    }
+                    ui.label(egui::RichText::new(sumi_core::timefmt::fmt_full(rp.cut, tz)).monospace().size(11.5));
+                    if ui.button(t("終了", "Exit")).clicked() {
+                        stop = true;
+                    }
+                });
+            });
+        });
+        if stop {
+            self.replay = None;
+        }
+    }
+
+    fn show_toasts(&mut self, ctx: &egui::Context, th: &Theme, now: f64) {
+        for tt in &mut self.toasts {
+            if tt.1 < 0.0 {
+                tt.1 = now + 7.0;
+            }
+        }
+        self.toasts.retain(|tt| tt.1 > now);
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("toasts")).anchor(Align2::RIGHT_BOTTOM, [-14.0, -14.0]).order(egui::Order::Foreground).interactable(false).show(ctx, |ui| {
+            for (msg, _) in &self.toasts {
+                egui::Frame::popup(ui.style()).stroke(Stroke::new(1.0, th.accent)).show(ui, |ui| {
+                    ui.label(egui::RichText::new(msg).size(13.0));
+                });
+                ui.add_space(4.0);
+            }
+        });
+    }
+}
+
+fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, col: Color32) {
+    let c = r.center();
+    let s = Stroke::new(1.4, col);
+    let dot = |q: Pos2| {
+        p.circle_filled(q, 2.2, col);
+    };
+    match tool {
+        Tool::Cursor => {
+            for (a, b) in [(vec2(-8.0, 0.0), vec2(-2.5, 0.0)), (vec2(2.5, 0.0), vec2(8.0, 0.0)), (vec2(0.0, -8.0), vec2(0.0, -2.5)), (vec2(0.0, 2.5), vec2(0.0, 8.0))] {
+                p.line_segment([c + a, c + b], s);
+            }
+        }
+        Tool::Trend => {
+            p.line_segment([c + vec2(-7.0, 6.0), c + vec2(7.0, -6.0)], s);
+            dot(c + vec2(-7.0, 6.0));
+            dot(c + vec2(7.0, -6.0));
+        }
+        Tool::Ray => {
+            p.line_segment([c + vec2(-7.0, 5.0), c + vec2(9.0, -6.0)], s);
+            dot(c + vec2(-7.0, 5.0));
+        }
+        Tool::HLine => {
+            p.line_segment([c + vec2(-9.0, 0.0), c + vec2(9.0, 0.0)], s);
+            dot(c);
+        }
+        Tool::VLine => {
+            p.line_segment([c + vec2(0.0, -9.0), c + vec2(0.0, 9.0)], s);
+            dot(c);
+        }
+        Tool::Rect => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 11.0)), 0.0, s, StrokeKind::Middle);
+        }
+        Tool::Channel => {
+            p.line_segment([c + vec2(-8.0, 2.0), c + vec2(8.0, -7.0)], s);
+            p.line_segment([c + vec2(-8.0, 8.0), c + vec2(8.0, -1.0)], s);
+        }
+        Tool::Fib => {
+            for (k, y) in [-7.0, -2.5, 1.0, 7.0].into_iter().enumerate() {
+                p.line_segment([c + vec2(-8.0, y), c + vec2(8.0, y)], Stroke::new(if k == 0 || k == 3 { 1.4 } else { 1.0 }, col));
+            }
+        }
+        Tool::Measure => {
+            p.line_segment([c + vec2(0.0, -8.0), c + vec2(0.0, 8.0)], s);
+            for sy in [-1.0, 1.0] {
+                p.line_segment([c + vec2(0.0, 8.0 * sy), c + vec2(-3.5, 4.0 * sy)], s);
+                p.line_segment([c + vec2(0.0, 8.0 * sy), c + vec2(3.5, 4.0 * sy)], s);
+            }
+            p.line_segment([c + vec2(-8.0, 0.0), c + vec2(-4.0, 0.0)], s);
+            p.line_segment([c + vec2(4.0, 0.0), c + vec2(8.0, 0.0)], s);
+        }
+        Tool::Text => {
+            p.line_segment([c + vec2(-6.0, -7.0), c + vec2(6.0, -7.0)], s);
+            p.line_segment([c + vec2(0.0, -7.0), c + vec2(0.0, 7.0)], s);
+        }
+        Tool::Arrow => {
+            let (a, b) = (c + vec2(-7.0, 6.0), c + vec2(7.0, -6.0));
+            p.line_segment([a, b], s);
+            p.line_segment([b, b + vec2(-6.5, 0.5)], s);
+            p.line_segment([b, b + vec2(-0.5, 6.5)], s);
+        }
+        Tool::ExtLine => {
+            p.line_segment([c + vec2(-9.0, 7.0), c + vec2(9.0, -7.0)], s);
+            dot(c + vec2(-3.5, 2.7));
+            dot(c + vec2(3.5, -2.7));
+        }
+        Tool::Xabcd => {
+            let pts = [c + vec2(-9.0, 6.0), c + vec2(-5.0, -7.0), c + vec2(0.0, 1.0), c + vec2(4.0, -5.0), c + vec2(9.0, 7.0)];
+            p.line(pts.to_vec(), s);
+            p.line_segment([pts[0], pts[2]], Stroke::new(1.0, col.gamma_multiply(0.6)));
+            p.line_segment([pts[2], pts[4]], Stroke::new(1.0, col.gamma_multiply(0.6)));
+        }
+        Tool::Position => {
+            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -8.0), c + vec2(7.0, 1.0)), 0.0, s, StrokeKind::Middle);
+            p.rect_filled(Rect::from_min_max(c + vec2(-7.0, 1.0), c + vec2(7.0, 6.0)), 0.0, col.gamma_multiply(0.55));
+            p.line_segment([c + vec2(-9.0, 1.0), c + vec2(9.0, 1.0)], s);
+        }
+        Tool::Ellipse => {
+            let pts: Vec<Pos2> = (0..=24).map(|k| {
+                let a = std::f32::consts::TAU * k as f32 / 24.0;
+                c + vec2(a.cos() * 8.0, a.sin() * 5.5)
+            }).collect();
+            p.line(pts, s);
+        }
+        Tool::Brush => {
+            let pts: Vec<Pos2> = (0..=16).map(|k| c + vec2(-8.0 + k as f32, (k as f32 * 0.75).sin() * 4.5)).collect();
+            p.line(pts, s);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        crate::JA.store(!self.s.english, std::sync::atomic::Ordering::Relaxed);
+        let th = Theme::new(self.s.theme, self.s.jp_candles).with_custom(self.s.custom_candles.then_some((self.s.up_rgb, self.s.down_rgb)), self.s.bg_custom.then_some(self.s.bg_rgb));
+        let th_key = hash_str(&format!("{:?}{}{}{:?}{:?}{}{:?}", self.s.theme, self.s.jp_candles, self.s.custom_candles, self.s.up_rgb, self.s.down_rgb, self.s.bg_custom, self.s.bg_rgb));
+        if self.theme_applied != Some(th_key) {
+            th.apply(&ctx);
+            self.theme_applied = Some(th_key);
+        }
+        let now = ui.input(|i| i.time);
+        let now_ms = crate::now_ms();
+        self.handle_drops(&ctx);
+        for (_, p, _) in &self.pops {
+            self.hub.ensure(&(p.cfg.symbol.clone(), p.cfg.tf), now);
+        }
+        if self.solo {
+            self.hub.tick(now, &[]);
+            egui::CentralPanel::no_frame().show(ui, |ui| self.pop_ui(ui, &th, now_ms, 0));
+            self.show_toasts(&ctx, &th, now);
+            return;
+        }
+        for p in &self.panes {
+            self.hub.ensure(&(p.cfg.symbol.clone(), p.cfg.tf), now);
+            for c in &p.cfg.compare {
+                self.hub.ensure(&(c.clone(), p.cfg.tf), now);
+            }
+        }
+        self.replay_tick(&ctx, &th, now);
+        self.undo_tick(&ctx, now);
+        self.screener(&ctx, &th, now);
+        self.backtest(&ctx, &th);
+        self.mt5_window(&ctx, &th, now);
+        self.mt5_warm_tick(now);
+        if self.hub.mt5_base != self.s.sync_url || self.hub.mt5_key != self.s.sync_key {
+            self.hub.mt5_base = self.s.sync_url.clone();
+            self.hub.mt5_key = self.s.sync_key.clone();
+        }
+        if self.hub.yahoo_proxy != self.s.yahoo_proxy {
+            self.hub.yahoo_proxy = self.s.yahoo_proxy.clone();
+        }
+        let watch: Vec<String> = if self.s.show_side { self.watch_vis.clone() } else { Vec::new() };
+        self.hub.tick(now, &watch);
+        self.net_tick(now);
+        self.check_alerts(now, now_ms, &ctx);
+
+        egui::Panel::top("bar").exact_size(36.0).resizable(false).show(ui, |ui| self.toolbar(ui, &th));
+        egui::Panel::left("tools").exact_size(36.0).resizable(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.tool_rail(ui, &th));
+        });
+        if self.s.show_side && ui.available_width() > 560.0 {
+            egui::Panel::right("side").default_size(236.0).size_range(180.0..=420.0).show(ui, |ui| self.side(ui, &th));
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| self.grid(ui, &th, now_ms));
+        self.pop_windows(&ctx, &th, now_ms);
+        self.windows(&ctx, &th);
+        self.show_toasts(&ctx, &th, now);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // チャート1つだけの窓(ブラウザ版)は、元の窓の設定を上書きしない
+        if self.solo {
+            return;
+        }
+        self.s.pops = self.pops.iter().map(|p| p.1.cfg.clone()).collect();
+        self.s.panes = self.panes.iter().map(|p| p.cfg.clone()).collect();
+        eframe::set_value(storage, eframe::APP_KEY, &self.s);
+    }
+}
+
+/// ブラウザ版で ?solo=番号 が付いていれば、その番号
+fn solo_param() -> Option<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let q = web_sys::window()?.location().search().ok()?;
+        q.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("solo=")).and_then(|v| v.parse().ok())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
+    }
+}

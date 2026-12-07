@@ -1,0 +1,13 @@
+# ビルドしたもの
+/target/
+/web/pkg/
+
+# 動かすと作られる、その人のデータ(公開しない)
+/sumi-state.json
+/sumi-mt5/
+
+# MT5 の設定のバックアップ(口座の情報が入る)
+/mt5/backup-profiles-*/
+
+.DS_Store
+*.tmp

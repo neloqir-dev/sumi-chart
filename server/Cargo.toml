@@ -1,0 +1,12 @@
+[package]
+name = "sumi-serve"
+description = "Sumi Chart のブラウザ版を配り、値段の中継・同期・MT5 との橋渡しをするサーバー"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tiny_http = "0.12"
+ureq = "3"

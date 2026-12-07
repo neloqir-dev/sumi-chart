@@ -1,0 +1,23 @@
+[package]
+name = "sumi-chart"
+description = "株・FX・暗号資産のチャート(アプリ版・ブラウザ版)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+sumi-core = { path = "../core" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11", "system_fonts", "clipboard"] }
+egui = "0.38"
+ehttp = "0.8"
+ewebsock = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Location"] }
+js-sys = "0.3"

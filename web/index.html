@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#151311">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.json">
+<title>Sumi Chart</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #151311; overflow: hidden; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; }
+  #boot { position: fixed; inset: 0; display: grid; place-items: center; color: #92897a; font: 14px system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="sumi_canvas"></canvas>
+<div id="boot">読み込み中…</div>
+<script type="module">
+  import init from './pkg/sumi-chart.js';
+  init().then(() => document.getElementById('boot').remove())
+        .catch(e => { document.getElementById('boot').textContent = '起動できませんでした: ' + e; });
+</script>
+</body>
+</html>
