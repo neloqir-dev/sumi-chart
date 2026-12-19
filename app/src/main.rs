@@ -6,6 +6,7 @@ mod app;
 mod chart;
 mod data;
 mod cloud;
+mod files;
 mod merge;
 mod model;
 mod net;

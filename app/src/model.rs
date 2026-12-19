@@ -226,7 +226,7 @@ pub fn fmt_price(v: f64) -> String {
     }
     let a = v.abs();
     let d = if a >= 10_000.0 {
-        digits_in(v, 1, 2)
+        2
     } else if a >= 100.0 {
         digits_in(v, 2, 3)
     } else if a >= 1.0 {

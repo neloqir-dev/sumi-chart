@@ -1339,15 +1339,21 @@ impl Pane {
         }
         p.circle_filled(pos2(r2.right() + 7.0, y0 + 9.0), 2.5, dot);
         x = r2.right() + 18.0;
-        let wide = main.width() > 420.0;
-        if wide {
-            for (k, v) in [(t("始", "O"), b.o), (t("高", "H"), b.h), (t("安", "L"), b.l), (t("終", "C"), b.c)] {
+        // 目盛りや右上のつまみにかからないところまで、入る分だけ出す
+        let edge = main.right() - 8.0;
+        let width = |s: &str, f: FontId| p.layout_no_wrap(s.to_string(), f, col).size().x;
+        let ohlc = [b.o, b.h, b.l, b.c].map(fmt_price);
+        let full: f32 = ohlc.iter().map(|s| width(s, mono()) + width(t("始", "O"), small()) + 11.0).sum();
+        if x + full < edge {
+            for (k, v) in [t("始", "O"), t("高", "H"), t("安", "L"), t("終", "C")].into_iter().zip(&ohlc) {
                 let a = p.text(pos2(x, y0 + 2.5), Align2::LEFT_TOP, k, small(), th.dim);
-                let bb = p.text(pos2(a.right() + 3.0, y0 + 2.5), Align2::LEFT_TOP, fmt_price(v), mono(), col);
+                let bb = p.text(pos2(a.right() + 3.0, y0 + 2.5), Align2::LEFT_TOP, v, mono(), col);
                 x = bb.right() + 8.0;
             }
-            p.text(pos2(x, y0 + 2.5), Align2::LEFT_TOP, format!("{chg:+.2}%"), mono(), col);
-            x += 62.0;
+        }
+        let pct = format!("{chg:+.2}%");
+        if x + width(&pct, mono()) < edge {
+            x = p.text(pos2(x, y0 + 2.5), Align2::LEFT_TOP, pct, mono(), col).right() + 4.0;
         }
         p.set(veil, under(Rect::from_min_max(pos2(main.left() + 4.0, y0 - 1.0), pos2(x.min(main.right() - 2.0), y0 + 18.0))));
         if !cmp_legend.is_empty() {
@@ -1400,7 +1406,8 @@ impl Pane {
             if resp.clicked() && press.is_some_and(|q| label.contains(q)) {
                 self.legend_open = if open { None } else { Some(uid) };
             }
-            if open || ptr.is_some_and(|q| row.contains(q)) {
+            // アイコンに乗るとチャート自体は「乗っていない」ことになるので、行の中にあるかどうかで見る
+            if open || ui.rect_contains_pointer(row) {
                 if open {
                     p.rect_filled(Rect::from_min_size(pos2(x, pos.y - 12.0), vec2(3.0 * step, 24.0)), 3.0, th.panel);
                 }
