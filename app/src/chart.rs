@@ -358,6 +358,24 @@ fn spread(out: &mut IndicatorOutput, at: &[usize]) {
     }
 }
 
+/// 前半と後半で別々に計算した指標をつなぐ(n は前半の本数)
+fn join(a: IndicatorOutput, mut b: IndicatorOutput, n: usize) -> IndicatorOutput {
+    for (k, pb) in b.plots.iter_mut().enumerate() {
+        let pa = a.plots.get(k);
+        let mut v: Vec<f64> = pa.map(|p| p.values.clone()).unwrap_or_default();
+        v.resize(n, f64::NAN);
+        v.append(&mut pb.values);
+        pb.values = v;
+        if let Some(cb) = &mut pb.colors {
+            let mut c = pa.and_then(|p| p.colors.clone()).unwrap_or_default();
+            c.resize(n, pb.color);
+            c.append(cb);
+            *cb = c;
+        }
+    }
+    b
+}
+
 /// 描画の点が入る足の番号。時間足を長くしたときに、次の足の側へずれないよう、その時刻を含む足に付ける
 fn bar_idx(bars: &[Bar], t: i64, tf_ms: i64) -> f64 {
     (time_to_idx(bars, t, tf_ms) + 1e-6).floor()
@@ -483,7 +501,7 @@ impl Pane {
         self.y_manual = None;
     }
 
-    fn compute(ind: &IndCfg, raw: &[Bar], higher: Option<(Vec<Bar>, Vec<usize>)>, cx: &mut Cx, key: u64) -> Cached {
+    fn compute(ind: &IndCfg, raw: &[Bar], higher: Option<(Vec<Bar>, Vec<usize>)>, coarse: usize, cx: &mut Cx, key: u64) -> Cached {
         let bars = higher.as_ref().map(|h| &h.0[..]).unwrap_or(raw);
         let mut c = Cached { key, name: String::new(), overlay: false, out: IndicatorOutput::default(), err: None, inputs: Vec::new(), backtest: None };
         match &ind.kind {
@@ -495,7 +513,9 @@ impl Pane {
                 let ps: Vec<String> = def.params.iter().zip(&ind.params).filter(|(d, v)| d.name != indicators::SRC.name && !(id == "vwap" && **v == 0.0)).map(|(_, v)| format!("{}", (v * 1000.0).round() / 1000.0)).collect();
                 c.name = if ps.is_empty() { def.name.to_string() } else { format!("{} {}", def.name, ps.join(",")) };
                 c.overlay = def.overlay;
-                c.out = indicators::compute(id, &ind.params, bars, cx.th.up.to_array(), cx.th.down.to_array());
+                let run = |b: &[Bar]| indicators::compute(id, &ind.params, b, cx.th.up.to_array(), cx.th.down.to_array());
+                // 古い側が荒い足(日足)でつないであるときは、分けて計算する。混ぜると、境目のあとの平均などがずれる
+                c.out = if higher.is_none() && coarse > 0 && coarse < bars.len() { join(run(&bars[..coarse]), run(&bars[coarse..]), coarse) } else { run(bars) };
             }
             IndKind::Script(name) => {
                 c.name = name.clone();
@@ -579,6 +599,7 @@ impl Pane {
         let sym = self.cfg.symbol.clone();
 
         // ── 指標の計算(足や設定が変わったときだけ) ──
+        let coarse = feed.and_then(|f| f.coarse_before).map(|t| raw.partition_point(|b| b.t < t)).unwrap_or(0);
         for ind in inds.iter() {
             let src_hash = match &ind.kind {
                 IndKind::Script(n) => cx.scripts.iter().find(|s| s.name == *n).map(|s| hash_of(&s.src)).unwrap_or(0),
@@ -591,7 +612,7 @@ impl Pane {
             let key = hash_of((key, htf, older.first().map(|b| b.t), htf.map(|t| older.partition_point(|b| b.t < t.start(raw.first().map(|b| b.t).unwrap_or(0))))));
             if self.cache.get(&ind.uid).map(|c| c.key) != Some(key) {
                 let higher = htf.filter(|_| !raw.is_empty()).map(|t| higher_bars(raw, t, older));
-                let c = Self::compute(ind, raw, higher, cx, key);
+                let c = Self::compute(ind, raw, higher, coarse, cx, key);
                 self.cache.insert(ind.uid, c);
             }
         }
@@ -1813,6 +1834,19 @@ mod tests {
         assert_eq!(hi.iter().map(|b| b.t / H).collect::<Vec<_>>(), vec![-20, -16, -12, -8, -4, 0, 4, 8]);
         assert_eq!((at[0], at[2], *at.last().unwrap()), (5, 6, 7));
         assert_eq!(hi[5].c, 50.0);
+    }
+
+    #[test]
+    fn coarse_bars_do_not_leak_into_fine_averages() {
+        let bars: Vec<Bar> = (0..10).map(|i| bar(i * H, if i < 5 { 1000.0 } else { 10.0 })).collect();
+        let run = |b: &[Bar]| indicators::compute("sma", &[3.0, 0.0], b, [1; 4], [2; 4]);
+        let o = join(run(&bars[..5]), run(&bars[5..]), 5);
+        let v = &o.plots[0].values;
+        assert_eq!((v.len(), v[4]), (10, 1000.0));
+        assert!(v[5].is_nan() && v[6].is_nan());
+        assert_eq!(v[7], 10.0);
+        let vol = |b: &[Bar]| indicators::compute("volume", &[3.0], b, [1; 4], [2; 4]);
+        assert_eq!(join(vol(&bars[..5]), vol(&bars[5..]), 5).plots[0].colors.as_ref().map(|c| c.len()), Some(10));
     }
 
     #[test]

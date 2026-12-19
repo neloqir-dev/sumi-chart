@@ -3079,14 +3079,14 @@ impl App {
                         }
                     }
                     let check = sumi_core::script::compile(&doc.src).and_then(|sc| sc.run(&[], &[]).map(|_| ()));
-                    egui::ScrollArea::vertical().id_salt("code").max_height(ui.available_height() - 64.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("code").max_height((ui.available_height() - if narrow { 110.0 } else { 64.0 }).max(80.0)).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut doc.src).code_editor().desired_width(f32::INFINITY).desired_rows(20));
                     });
                     match &check {
                         Ok(()) => ui.label(egui::RichText::new(t("問題なし。編集するとチャートにすぐ反映されます。", "OK. Edits apply to charts immediately.")).color(th.dim).size(11.5)),
                         Err(e) => ui.label(egui::RichText::new(e).color(th.up).size(12.0)),
                     };
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(check.is_ok(), egui::Button::new(t("チャートに追加", "Add to chart"))).clicked() {
                             add = Some(doc.name.clone());
                         }
@@ -3122,7 +3122,7 @@ impl App {
         let mut do_pull = false;
         let mut do_push = false;
         let mut restore = false;
-        fit(ctx, egui::Window::new(t("設定", "Settings")).open(&mut open).collapsible(false).resizable(false).vscroll(true), [300.0, 70.0], [430.0, 560.0]).show(ctx, |ui| {
+        fit(ctx, egui::Window::new(t("設定", "Settings")).open(&mut open).collapsible(false).resizable(false).vscroll(ctx.content_rect().height() < 640.0), [300.0, 70.0], [430.0, 120.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (k, name) in [t("表示", "Display"), t("同期", "Sync"), "AI", t("データ", "Data")].into_iter().enumerate() {
                     ui.selectable_value(&mut self.settings_tab, k as u8, name);
@@ -3130,9 +3130,11 @@ impl App {
             });
             ui.separator();
             let note = |ui: &mut Ui, s: &str| {
-                ui.set_max_width(ctx.content_rect().width() - 36.0);
+                ui.set_max_width((ctx.content_rect().width() - 36.0).min(560.0));
                 ui.label(egui::RichText::new(s).color(th.dim).size(11.5));
             };
+            // 狭い画面では、見出しの列を引いた残りに欄を収める
+            let fw = (ctx.content_rect().width() - 180.0).clamp(120.0, 260.0);
             match self.settings_tab {
                 0 => {
                     egui::Grid::new("setgrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -3144,7 +3146,10 @@ impl App {
                         ui.end_row();
                         ui.label(t("足の色", "Candle colors"));
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            if self.narrow {
+                                ui.set_max_width(fw);
+                            }
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.selectable_label(!self.s.custom_candles && self.s.jp_candles, t("陽線 朱 / 陰線 藍", "Up red / down blue")).clicked() {
                                     (self.s.custom_candles, self.s.jp_candles) = (false, true);
                                 }
@@ -3192,7 +3197,7 @@ impl App {
                         self.s.tz_min = (hours * 60.0).round() as i32;
                         ui.end_row();
                         ui.label(t("アラートの通知先", "Alert webhook"));
-                        ui.add(egui::TextEdit::singleline(&mut self.s.alert_webhook).desired_width(240.0).hint_text(t("鳴ったら POST するURL(Discord や自作ボットなど)。空欄でなし", "URL to POST when an alert fires; empty = off"))).on_hover_text(t("アプリを開いている間だけ届きます。ブラウザ版は相手側の設定(CORS)によっては届きません。", "Only while the app is open. In the web build the target must allow cross-origin requests."));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.alert_webhook).desired_width(fw).hint_text(t("鳴ったら POST するURL(Discord や自作ボットなど)。空欄でなし", "URL to POST when an alert fires; empty = off"))).on_hover_text(t("アプリを開いている間だけ届きます。ブラウザ版は相手側の設定(CORS)によっては届きません。", "Only while the app is open. In the web build the target must allow cross-origin requests."));
                         ui.end_row();
                         if self.s.alert_webhook.trim().starts_with("http") {
                             ui.label("");
@@ -3206,7 +3211,7 @@ impl App {
                             ui.end_row();
                         }
                         ui.label(t("株・FXの中継URL", "Stock/FX proxy URL"));
-                        ui.add(egui::TextEdit::singleline(&mut self.s.yahoo_proxy).desired_width(240.0).hint_text(t("ブラウザ版のみ必要。空欄で直接接続", "Web build only; empty = direct")));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.yahoo_proxy).desired_width(fw).hint_text(t("ブラウザ版のみ必要。空欄で直接接続", "Web build only; empty = direct")));
                         ui.end_row();
                         #[cfg(not(target_arch = "wasm32"))]
                         {
@@ -3245,10 +3250,10 @@ impl App {
                         if self.s.sync_backend == 1 {
                             let before = self.s.fb.clone();
                             ui.label(t("プロジェクト ID", "Project ID"));
-                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.project).desired_width(260.0).hint_text("my-sumi-chart"));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.project).desired_width(fw).hint_text("my-sumi-chart"));
                             ui.end_row();
                             ui.label(t("ウェブ API キー", "Web API key"));
-                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.api_key).password(true).desired_width(260.0).hint_text(t("Firebase のプロジェクトの設定にある値", "From Firebase project settings")));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.api_key).password(true).desired_width(fw).hint_text(t("Firebase のプロジェクトの設定にある値", "From Firebase project settings")));
                             ui.end_row();
                             if before != self.s.fb {
                                 self.s.fb_session = None;
@@ -3269,8 +3274,8 @@ impl App {
                                 }
                                 None => {
                                     ui.vertical(|ui| {
-                                        ui.add(egui::TextEdit::singleline(&mut self.fb_email).desired_width(260.0).hint_text(t("メールアドレス", "Email")));
-                                        ui.add(egui::TextEdit::singleline(&mut self.fb_password).password(true).desired_width(260.0).hint_text(t("パスワード(6文字以上)", "Password (6+ chars)")));
+                                        ui.add(egui::TextEdit::singleline(&mut self.fb_email).desired_width(fw).hint_text(t("メールアドレス", "Email")));
+                                        ui.add(egui::TextEdit::singleline(&mut self.fb_password).password(true).desired_width(fw).hint_text(t("パスワード(6文字以上)", "Password (6+ chars)")));
                                         ui.horizontal(|ui| {
                                             let ok = !self.auth_busy && self.s.fb.ready() && self.fb_email.contains('@') && self.fb_password.len() >= 6;
                                             let mut go = None;
@@ -3294,10 +3299,10 @@ impl App {
                             }
                         } else {
                             ui.label(t("サーバー", "Server"));
-                            ui.add(egui::TextEdit::singleline(&mut self.s.sync_url).desired_width(260.0).hint_text(if cfg!(target_arch = "wasm32") { t("空欄 = いま開いているサーバー", "empty = this server") } else { "http://127.0.0.1:4174" }));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.sync_url).desired_width(fw).hint_text(if cfg!(target_arch = "wasm32") { t("空欄 = いま開いているサーバー", "empty = this server") } else { "http://127.0.0.1:4174" }));
                             ui.end_row();
                             ui.label(t("合言葉", "Key"));
-                            ui.add(egui::TextEdit::singleline(&mut self.s.sync_key).password(true).desired_width(260.0).hint_text(t("サーバーを --key 付きで動かした場合だけ", "only if the server runs with --key")));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.sync_key).password(true).desired_width(fw).hint_text(t("サーバーを --key 付きで動かした場合だけ", "only if the server runs with --key")));
                             ui.end_row();
                         }
                         ui.label(t("自動", "Automatic"));
@@ -3367,7 +3372,7 @@ impl App {
                 _ => {
                     egui::Grid::new("aigrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                         ui.label(t("APIキー", "API key"));
-                        ui.add(egui::TextEdit::singleline(&mut self.s.ai_key).password(true).desired_width(260.0).hint_text("sk-ant-…"));
+                        ui.add(egui::TextEdit::singleline(&mut self.s.ai_key).password(true).desired_width(fw).hint_text("sk-ant-…"));
                         ui.end_row();
                         ui.label(t("モデル", "Model"));
                         let cur = net::AI_MODELS.iter().find(|m| m.0 == self.s.ai_model).map(|m| m.1).unwrap_or("?");
@@ -3936,13 +3941,18 @@ impl App {
         let mut open = true;
         let mut pick = None;
         fit(ctx, egui::Window::new(format!("{}  ·  {}", t("スクリーナー", "Screener"), tf.label())).id(egui::Id::unique("screener_win")).open(&mut open), [180.0, 90.0], [560.0, 360.0]).show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.scope(|ui| {
+                if self.narrow {
+                    ui.set_max_width(ctx.content_rect().width() - 36.0);
+                }
+                ui.horizontal_wrapped(|ui| {
                 for (k, name) in [t("すべて", "All"), t("RSI 30以下", "RSI ≤ 30"), t("RSI 70以上", "RSI ≥ 70"), t("200MAより上", "Above MA200"), t("200MAより下", "Below MA200")].into_iter().enumerate() {
                     ui.selectable_value(&mut self.scr_filter, k as u8, name);
                 }
                 ui.checkbox(&mut self.scr_all, t("全リスト", "All lists"));
-            });
+                });
             ui.label(egui::RichText::new(t("いま選んでいる時間足で計算します。見出しを押すと並べ替え、行を押すとその銘柄を開きます。", "Computed on the current timeframe. Click a header to sort, a row to open the symbol.")).color(th.dim).size(11.0));
+            });
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Grid::new("scr").num_columns(7).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
