@@ -2,7 +2,7 @@
 
 use crate::data::{self, Feed, Status};
 use crate::model::*;
-use crate::theme::{c32, Theme};
+use crate::theme::{c32, ink, LINE_MIN, TEXT_MIN, Theme};
 use crate::t;
 use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 use std::collections::HashMap;
@@ -251,6 +251,18 @@ fn round_to(v: f64, span: f64) -> f64 {
     let d = (4.0 - span.log10().ceil()).clamp(0.0, 14.0) as i32;
     let k = 10f64.powi(d);
     (v * k).round() / k
+}
+
+/// 値の幅が無い(または値が無い)とき、目盛りが細かくなりすぎないよう幅を持たせる
+fn spread_flat(lo: f64, hi: f64) -> (f64, f64) {
+    if lo > hi || (lo == 0.0 && hi == 0.0) {
+        (0.0, 1.0)
+    } else if hi - lo <= lo.abs().max(hi.abs()) * 1e-9 {
+        let w = lo.abs() * 0.01;
+        (lo - w, hi + w)
+    } else {
+        (lo, hi)
+    }
 }
 
 fn fmt_axis(v: f64, span: f64) -> String {
@@ -1066,7 +1078,7 @@ impl Pane {
         // 重ねる指標
         for (uid, vis) in &cached {
             if let Some(c) = self.cache.get(uid).filter(|c| *vis && c.overlay && c.err.is_none()) {
-                paint_plots(&mut sh, &c.out, &xm, &ym, i_lo, i_hi, n, self.bw, None);
+                paint_plots(&mut sh, &c.out, &xm, &ym, i_lo, i_hi, n, self.bw, None, th.bg);
             }
         }
         mp.extend(sh.drain(..));
@@ -1114,7 +1126,7 @@ impl Pane {
         let mut cmp_legend: Vec<(String, Color32, Option<f64>)> = Vec::new();
         for (k, csym) in self.cfg.compare.iter().enumerate() {
             let pal = indicators::PALETTE;
-            let col = c32(pal[(k + 4) % pal.len()]);
+            let col = ink(pal[(k + 4) % pal.len()], th.bg, TEXT_MIN);
             let cb: &[Bar] = cx.feeds.get(&(csym.clone(), self.cfg.tf)).map(|f| &f.bars[..]).unwrap_or(&[]);
             let cb_cut = cx.replay_end.map(|end| replay_bars(cb, self.cfg.tf, end, csym, cx.feeds));
             let cb = cb_cut.as_deref().unwrap_or(cb);
@@ -1202,7 +1214,10 @@ impl Pane {
             let rem = (raw[n - 1].t + tf_ms - cx.now_ms) / 1000;
             if rem > 0 && rem < tf_ms / 1000 + 1 {
                 let s = if rem >= 86_400 { format!("{}d {}h", rem / 86_400, rem % 86_400 / 3600) } else if rem >= 3600 { format!("{}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60) } else { format!("{:02}:{:02}", rem / 60, rem % 60) };
-                p.text(pos2(axis_x + 6.0, ly_c + 16.0), Align2::LEFT_CENTER, s, mono(), th.dim);
+                // 値段の札の下(入らなければ上)に。目盛りの数字と重ならないよう、下地を敷く
+                let y = if ly_c + 24.0 > main.bottom() { ly_c - 16.0 } else { ly_c + 16.0 };
+                p.rect_filled(Rect::from_min_max(pos2(axis_x + 1.0, y - 7.5), pos2(rect.right(), y + 7.5)), 0.0, th.bg);
+                p.text(pos2(axis_x + 6.0, y), Align2::LEFT_CENTER, s, mono(), th.dim);
             }
         }
 
@@ -1274,10 +1289,10 @@ impl Pane {
                 lo = lo.min(*v);
                 hi = hi.max(*v);
             }
-            if lo > hi {
-                (lo, hi) = (0.0, 1.0);
-            }
-            let pad = ((hi - lo) * 0.1).max(1e-9);
+            // 出来高の無い指数など、全部 0 のときは、目盛りは 0 だけにする
+            let zero = lo == 0.0 && hi == 0.0;
+            let (lo, hi) = spread_flat(lo, hi);
+            let pad = (hi - lo) * 0.1;
             let sm = YMap { top: r.top() + 4.0, bot: r.bottom() - 3.0, lo: lo - pad, hi: hi + pad, log: false };
             let sp = p.with_clip_rect(r);
             for (x, _, _) in &tlabels {
@@ -1287,13 +1302,13 @@ impl Pane {
             for (v, col) in &c.out.hlines {
                 dashed(&mut sh, pos2(r.left(), sm.y(*v)), pos2(r.right(), sm.y(*v)), Stroke::new(1.0, c32(*col).gamma_multiply(0.6)));
             }
-            paint_plots(&mut sh, &c.out, &xm, &sm, i_lo, i_hi, n, self.bw, Some(sm.y(0.0)));
+            paint_plots(&mut sh, &c.out, &xm, &sm, i_lo, i_hi, n, self.bw, Some(sm.y(0.0)), th.bg);
             sp.extend(sh.drain(..));
             let st = nice_step((sm.hi - sm.lo) / (r.height() as f64 / 30.0).max(1.0));
             let mut v = (sm.lo / st).ceil() * st;
             // 値がどうであっても、ここで止まらなくなることがないよう回数を区切る
             for _ in 0..40 {
-                if !(v <= sm.hi) {
+                if !(v <= sm.hi) || (zero && v > st * 0.5) {
                     break;
                 }
                 let y = sm.y(v);
@@ -1434,7 +1449,7 @@ impl Pane {
                     if matches!(pl.kind, PlotKind::MarkAbove | PlotKind::MarkBelow) {
                         continue;
                     }
-                    x = p.text(pos2(x, pos.y), Align2::LEFT_CENTER, if c.overlay { fmt_price(v) } else { fmt_compact(v) }, mono(), c32([pc[0], pc[1], pc[2], 255])).right() + 7.0;
+                    x = p.text(pos2(x, pos.y), Align2::LEFT_CENTER, if c.overlay { fmt_price(v) } else { fmt_compact(v) }, mono(), ink([pc[0], pc[1], pc[2], 255], th.bg, TEXT_MIN)).right() + 7.0;
                 }
             }
             p.set(veil, under(Rect::from_min_max(pos2(pos.x - 4.0, pos.y - 8.0), pos2(x.min(main.right() - 2.0), pos.y + 8.0))));
@@ -1579,21 +1594,22 @@ fn paint_under(sh: &mut Vec<Shape>, out: &IndicatorOutput, xm: &XMap, ym: &YMap,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_plots(sh: &mut Vec<Shape>, out: &IndicatorOutput, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>) {
+fn paint_plots(sh: &mut Vec<Shape>, out: &IndicatorOutput, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>, back: Color32) {
     for pl in &out.plots {
-        paint_plot(sh, pl, xm, ym, i_lo, i_hi, n, bw, zero_y);
+        paint_plot(sh, pl, xm, ym, i_lo, i_hi, n, bw, zero_y, back);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>) {
+fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>, back: Color32) {
     let off = pl.offset as i64;
     let lo = (i_lo as i64 - off - 1).max(0);
     let hi = (i_hi as i64 - off + 1).min(pl.values.len() as i64 - 1).min(n as i64 + 400);
     if hi < lo {
         return;
     }
-    let col_at = |j: i64| c32(pl.colors.as_ref().and_then(|c| c.get(j as usize)).copied().unwrap_or(pl.color));
+    let col_at = |j: i64| ink(pl.colors.as_ref().and_then(|c| c.get(j as usize)).copied().unwrap_or(pl.color), back, LINE_MIN);
+    let line = ink(pl.color, back, LINE_MIN);
     let stride = ((0.6 / bw).ceil() as i64).max(1);
     match pl.kind {
         PlotKind::Line => {
@@ -1620,14 +1636,14 @@ fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, xm: &XMap, ym: &YMap, i_lo: usize,
                     if v.is_finite() {
                         pts.push(pos2(xm.x((j + off) as f64), ym.y(v)));
                     } else if pts.len() > 1 {
-                        sh.push(Shape::line(std::mem::take(&mut pts), Stroke::new(pl.width, c32(pl.color))));
+                        sh.push(Shape::line(std::mem::take(&mut pts), Stroke::new(pl.width, line)));
                     } else {
                         pts.clear();
                     }
                     j += stride;
                 }
                 if pts.len() > 1 {
-                    sh.push(Shape::line(pts, Stroke::new(pl.width, c32(pl.color))));
+                    sh.push(Shape::line(pts, Stroke::new(pl.width, line)));
                 }
             }
         }
@@ -1666,7 +1682,7 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
     if sp.is_empty() {
         return;
     }
-    let col = c32(d.color);
+    let col = ink(d.color, th.bg, LINE_MIN);
     let stroke = Stroke::new(if selected { d.width + 0.8 } else { d.width }, col);
     let soft = col.gamma_multiply(0.14);
     match d.kind {
@@ -1808,6 +1824,14 @@ mod tests {
             let v = ticks(&ym);
             assert!(v.len() >= 3 && v.iter().all(|x| *x >= lo * 0.999 && *x <= hi * 1.001), "{lo}..{hi}: {v:?}");
         }
+    }
+
+    #[test]
+    fn flat_panes_get_a_sane_scale() {
+        assert_eq!((spread_flat(0.0, 0.0), spread_flat(f64::MAX, f64::MIN)), ((0.0, 1.0), (0.0, 1.0)));
+        assert_eq!((spread_flat(50.0, 50.0), spread_flat(-2.0, 3.0)), ((49.5, 50.5), (-2.0, 3.0)));
+        // とても小さい値でも、動いていればそのまま
+        assert_eq!(spread_flat(1e-12, 3e-12), (1e-12, 3e-12));
     }
 
     #[test]

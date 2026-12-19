@@ -47,16 +47,6 @@ pub struct Store {
     at_once: usize,
 }
 
-/// 1時間より長い足か
-fn slow(tf: &str) -> bool {
-    matches!(tf, "H2" | "H4" | "D1" | "W1" | "MN1")
-}
-/// MT5 に「この時刻から後ろ」と頼むときの時刻(秒)。業者の時差が1時間動くと、いま動いている足が
-/// 範囲から外れて止まる(月足なら月末まで)ので、長い足は少し手前から頼む
-fn ask_from(tf: &str, last_ms: Option<i64>) -> i64 {
-    last_ms.map_or(0, |t| t / 1000 - if slow(tf) { 3700 } else { 0 })
-}
-
 const FINE: [&str; 3] = ["M1", "M3", "M5"];
 /// 細かい足を過去まで取らない設定のとき、取っておく日数
 const FINE_DAYS: i64 = 31;
@@ -164,6 +154,16 @@ impl Series {
     fn oldest(&self) -> Option<i64> {
         self.older.last().or(self.bars.first()).map(|b| b.0)
     }
+}
+
+/// 1時間より長い足か
+fn slow(tf: &str) -> bool {
+    matches!(tf, "H2" | "H4" | "D1" | "W1" | "MN1")
+}
+/// MT5 に「この時刻から後ろ」と頼むときの時刻(秒)。業者の時差が1時間動くと、いま動いている足が
+/// 範囲から外れて止まる(月足なら月末まで)ので、長い足は少し手前から頼む
+fn ask_from(tf: &str, last_ms: Option<i64>) -> i64 {
+    last_ms.map_or(0, |t| t / 1000 - if slow(tf) { 3700 } else { 0 })
 }
 
 impl Store {

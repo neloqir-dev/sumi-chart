@@ -119,6 +119,55 @@ impl Theme {
     }
 }
 
+/// 線や目印に要る、背景とのコントラスト
+pub const LINE_MIN: f32 = 2.2;
+/// 小さい文字に要る、背景とのコントラスト
+pub const TEXT_MIN: f32 = 3.5;
+
+fn luminance(c: Color32) -> f32 {
+    let f = |v: u8| (v as f32 / 255.0).powi(2);
+    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// 指標や描画の色を、いまの背景の上で見えるところまで暗く(暗い背景なら明るく)する。
+/// もともと見える色はそのまま。半分より薄い色は、わざと薄くしたものなので触らない
+pub fn ink(c: [u8; 4], bg: Color32, min: f32) -> Color32 {
+    if c[3] < 128 || contrast(c32([c[0], c[1], c[2], 255]), bg) >= min {
+        return c32(c);
+    }
+    let to = if luminance(bg) > 0.18 { 0.0 } else { 255.0 };
+    let mix = |k: f32| c32([c[0], c[1], c[2], 255].map(|v| (v as f32 + (to - v as f32) * k).round() as u8));
+    let k = (1..=20).map(|i| i as f32 / 20.0).find(|k| contrast(mix(*k), bg) >= min).unwrap_or(1.0);
+    let m = mix(k);
+    c32([m.r(), m.g(), m.b(), c[3]])
+}
+
 pub fn c32(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_stay_visible_on_any_background() {
+        for kind in [ThemeKind::Sumi, ThemeKind::Washi] {
+            let bg = Theme::new(kind, true).bg;
+            for c in [[230, 223, 208, 255], [224, 165, 38, 255], [24, 22, 20, 255], [255, 255, 255, 255], [0, 0, 0, 255]] {
+                for min in [LINE_MIN, TEXT_MIN] {
+                    let o = ink(c, bg, min);
+                    assert!(contrast(o, bg) >= min, "{c:?} on {bg:?}: {o:?}");
+                }
+            }
+            // 見える色と、わざと薄くした色は変えない
+            assert_eq!(ink([196, 62, 40, 255], bg, LINE_MIN), c32([196, 62, 40, 255]));
+            assert_eq!(ink([230, 223, 208, 40], bg, LINE_MIN), c32([230, 223, 208, 40]));
+        }
+    }
 }

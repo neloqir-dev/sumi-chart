@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::data::{self, Hub, Tf};
 use crate::model::*;
 use crate::t;
-use crate::theme::{c32, Theme, ThemeKind};
+use crate::theme::{ink, Theme, ThemeKind, LINE_MIN};
 use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -672,12 +672,7 @@ impl App {
                 "CSV" => "CSV",
                 _ => "Yahoo Finance",
             };
-            let row = (data::display(&other).to_string(), src.to_string(), other);
-            if out.is_empty() {
-                out.push(row);
-            } else {
-                out.push(row);
-            }
+            out.push((data::display(&other).to_string(), src.to_string(), other));
         }
         out
     }
@@ -1816,7 +1811,7 @@ impl App {
                     let tip = arc[0];
                     ui.painter().line(arc, Stroke::new(1.5, col));
                     ui.painter().line_segment([tip, tip + vec2(sx * 4.5, -1.0)], Stroke::new(1.5, col));
-                    ui.painter().line_segment([tip, tip + vec2(sx * -1.0, -4.5)], Stroke::new(1.5, col));
+                    ui.painter().line_segment([tip, tip + vec2(-sx, -4.5)], Stroke::new(1.5, col));
                     if resp.clicked() {
                         self.step_history(redo);
                     }
@@ -2087,7 +2082,7 @@ impl App {
         for col in [PALETTE[0], PALETTE[6], PALETTE[1], PALETTE[3], PALETTE[2], [230, 223, 208, 255]] {
             let (r, resp) = ui.allocate_exact_size(vec2(30.0, 14.0), Sense::click());
             let sw = Rect::from_center_size(r.center(), vec2(16.0, 8.0));
-            ui.painter().rect_filled(sw, 1.0, c32(col));
+            ui.painter().rect_filled(sw, 1.0, ink(col, th.panel, LINE_MIN));
             if self.s.draw_color == col {
                 ui.painter().rect_stroke(sw.expand(2.0), 1.0, Stroke::new(1.0, th.text), StrokeKind::Outside);
             }
