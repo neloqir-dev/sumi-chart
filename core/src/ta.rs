@@ -5,16 +5,27 @@ pub const NAN: f64 = f64::NAN;
 pub fn sma(src: &[f64], n: usize) -> Vec<f64> {
     let n = n.max(1);
     let mut out = vec![NAN; src.len()];
-    let (mut sum, mut nans) = (0.0, 0usize);
+    // 足したり引いたりを続けると、こぼれた端数がたまる。lost にためて戻し、同じ値が続いたところでは捨てる
+    // (出来高 0 が続いた区間で、0 ではないごみが残るため)
+    let (mut sum, mut lost, mut nans, mut run) = (0.0f64, 0.0f64, 0usize, 0usize);
     for i in 0..src.len() {
         let x = src[i];
-        if x.is_nan() { nans += 1 } else { sum += x }
+        let mut add = |v: f64| {
+            let t = sum + v;
+            lost += if sum.abs() >= v.abs() { (sum - t) + v } else { (v - t) + sum };
+            sum = t;
+        };
+        if x.is_nan() { nans += 1 } else { add(x) }
         if i >= n {
             let y = src[i - n];
-            if y.is_nan() { nans -= 1 } else { sum -= y }
+            if y.is_nan() { nans -= 1 } else { add(-y) }
+        }
+        run = if i > 0 && src[i - 1] == x { run + 1 } else { 1 };
+        if run >= n {
+            (sum, lost) = (x * n as f64, 0.0);
         }
         if i + 1 >= n && nans == 0 {
-            out[i] = sum / n as f64;
+            out[i] = if run >= n { x } else { (sum + lost) / n as f64 };
         }
     }
     out
@@ -243,7 +254,7 @@ pub fn mfi(tp: &[f64], vol: &[f64], n: usize) -> Vec<f64> {
     let (p, q) = (sum(&pos, n), sum(&neg, n));
     p.iter()
         .zip(&q)
-        .map(|(p, q)| if p.is_nan() || q.is_nan() { NAN } else if *q == 0.0 { 100.0 } else { 100.0 - 100.0 / (1.0 + p / q) })
+        .map(|(p, q)| if p.is_nan() || q.is_nan() { NAN } else if *q == 0.0 { if *p == 0.0 { 50.0 } else { 100.0 } } else { 100.0 - 100.0 / (1.0 + p / q) })
         .collect()
 }
 
@@ -294,7 +305,8 @@ pub fn psar(h: &[f64], l: &[f64], start: f64, inc: f64, max: f64) -> Vec<f64> {
             sar = sar.min(l[i - 1]).min(l[i - 2]);
             if l[i] < sar {
                 up = false;
-                sar = ep;
+                // 反転した足の高値がそれまでの高値を超えていることもある。線が足の中に入らないようにする
+                sar = ep.max(h[i]);
                 ep = l[i];
                 af = start;
             } else if h[i] > ep {
@@ -305,7 +317,7 @@ pub fn psar(h: &[f64], l: &[f64], start: f64, inc: f64, max: f64) -> Vec<f64> {
             sar = sar.max(h[i - 1]).max(h[i - 2]);
             if h[i] > sar {
                 up = true;
-                sar = ep;
+                sar = ep.min(l[i]);
                 ep = h[i];
                 af = start;
             } else if l[i] < ep {
@@ -345,6 +357,30 @@ pub fn supertrend(h: &[f64], l: &[f64], c: &[f64], n: usize, factor: f64) -> (Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_left_over_on_flat_stretches() {
+        // 大きな出来高のあとに、出来高 0・値動きなしが続く
+        let n = 60;
+        let c: Vec<f64> = (0..n).map(|i| if i < 30 { 100.1 + (i as f64 * 0.7).sin() * 3.3 } else { 101.7 }).collect();
+        let v: Vec<f64> = (0..n).map(|i| if i < 30 { 1234.567 * (1.0 + (i as f64 * 1.3).cos().abs()) } else { 0.0 }).collect();
+        assert_eq!(sma(&v, 10)[45], 0.0);
+        assert!(vwma(&c, &v, 10)[45].is_nan());
+        assert_eq!((mfi(&c, &v, 10)[45], cci(&c, 10)[45]), (50.0, 0.0));
+        // 途中の平均は、毎回足し直したものと同じ
+        for i in 9..n {
+            let want = c[i - 9..=i].iter().sum::<f64>() / 10.0;
+            assert!((sma(&c, 10)[i] - want).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn psar_never_sits_inside_the_reversal_bar() {
+        // 上昇のあと、高値を更新してから大きく下げた足で反転する
+        let h = [10.0, 11.0, 12.0, 13.0, 15.0];
+        let l = [9.0, 10.0, 11.0, 12.0, 5.0];
+        assert_eq!(psar(&h, &l, 0.02, 0.02, 0.2)[4], 15.0);
+    }
 
     #[test]
     fn basics() {

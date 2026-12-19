@@ -771,6 +771,16 @@ struct Entry {
     limit: Option<f64>,
     /// 出した足の番号
     at: usize,
+    /// strategy.order の注文。反対向きの建玉はその数量だけ減らし、同じ向きなら足す
+    net: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Hit {
+    /// strategy.exit の決まりで手じまう
+    Exit,
+    /// 注文(番号)
+    Order(usize),
 }
 
 /// strategy.exit の決まり。from が空なら、どの建玉にも効く
@@ -786,7 +796,8 @@ struct ExitRule {
 }
 
 /// 売買の帳簿。成行は「出した次の足の始値」で約定する。逆指値・指値は、足の高値・安値が届いたら約定。
-/// 同じ足で両方に届いた場合は、不利な側(逆指値)を先に約定させる。
+/// 同じ足で両方に届いた場合は、不利な側(逆指値)を先に約定させる。足の途中で建てたものの指値の利食いは、
+/// 建てたあとに必ず届いたと言えるときだけ約定させる。
 struct Strat {
     initial: f64,
     /// 0: 資産の%  1: 数量を固定  2: 金額を固定
@@ -814,11 +825,20 @@ impl Strat {
         if self.pos == 0.0 {
             return;
         }
-        let q = self.pos.abs();
-        let pnl = self.pos * (price - self.avg) - self.comm * q * (self.avg + price);
+        self.close_part(self.pos.abs(), price, i, t, open);
+    }
+
+    /// 建玉のうち q だけを手じまう
+    fn close_part(&mut self, q: f64, price: f64, i: usize, t: i64, open: bool) {
+        let dir = self.pos.signum();
+        let pnl = dir * q * (price - self.avg) - self.comm * q * (self.avg + price);
         self.trades.push(Trade { long: self.pos > 0.0, entry_i: self.entry_i, entry_t: self.entry_t, entry: self.avg, exit_i: i, exit_t: t, exit: price, qty: q, pnl, pct: pnl / (q * self.avg) * 100.0, open });
         if !open {
             self.realized += pnl;
+            if q < self.pos.abs() {
+                self.pos -= dir * q;
+                return;
+            }
             self.pos = 0.0;
             for x in &mut self.exits {
                 x.live = false;
@@ -836,7 +856,8 @@ impl Strat {
 
     /// 注文を約定させる。反対向きの建玉があれば、先に手じまう
     fn fill(&mut self, o: Entry, price: f64, i: usize, t: i64) {
-        if self.pos != 0.0 && (self.pos > 0.0) == o.long {
+        let same = self.pos != 0.0 && (self.pos > 0.0) == o.long;
+        if same && !o.net {
             return;
         }
         // この注文のための決まりを、手じまいで消える前に取り分ける
@@ -844,14 +865,37 @@ impl Strat {
         for x in std::mem::take(&mut self.exits) {
             if (x.from.is_empty() || x.from == o.id) && x.at >= o.at { mine.push(x) } else { self.exits.push(x) }
         }
-        self.close(price, i, t, false);
-        let q = o.qty.unwrap_or(match self.qty_type {
-            0 => self.realized * self.qty_val / 100.0 / price,
+        if !o.net {
+            self.close(price, i, t, false);
+        }
+        let mut q = o.qty.unwrap_or(match self.qty_type {
+            0 => self.equity_at(price) * self.qty_val / 100.0 / price,
             1 => self.qty_val,
             _ => self.qty_val / price,
         });
         if !(q > 0.0) || !q.is_finite() {
             return;
+        }
+        let held = self.pos.abs();
+        if same {
+            self.avg = (self.avg * held + price * q) / (held + q);
+            self.pos += if o.long { q } else { -q };
+            for mut x in mine {
+                x.live = true;
+                self.exits.push(x);
+            }
+            return;
+        }
+        if held > 0.0 {
+            // 差がごくわずかなら、ぴったり手じまう
+            if q < held * (1.0 - 1e-9) {
+                return self.close_part(q, price, i, t, false);
+            }
+            self.close(price, i, t, false);
+            q -= held;
+            if q <= held * 1e-9 {
+                return;
+            }
         }
         self.pos = if o.long { q } else { -q };
         self.avg = price;
@@ -869,46 +913,88 @@ impl Strat {
         if std::mem::take(&mut self.pend_close) {
             self.close(b.o, i, b.t, false);
         }
-        // 始値で約定するもの(成行と、始値ですでに届いている逆指値・指値)が先。残りは足の途中で届いたら約定
-        for at_open in [true, false] {
-            let mut k = 0;
-            while k < self.orders.len() {
-                let o = &self.orders[k];
-                let price = match (o.stop, o.limit) {
-                    (None, None) => Some(b.o),
-                    (Some(s), _) if at_open => Some(b.o).filter(|_| if o.long { b.o >= s } else { b.o <= s }),
-                    (_, Some(l)) if at_open => Some(b.o).filter(|_| if o.long { b.o <= l } else { b.o >= l }),
-                    (Some(s), _) => Some(s).filter(|_| if o.long { b.h >= s } else { b.l <= s }),
-                    (_, Some(l)) => Some(l).filter(|_| if o.long { b.l <= l } else { b.h >= l }),
-                };
-                match price {
-                    Some(px) => {
-                        let o = self.orders.remove(k);
-                        self.fill(o, px, i, b.t);
-                    }
-                    None => k += 1,
+        // 始値で約定するもの(成行と、始値ですでに届いている逆指値・指値)が先
+        let mut k = 0;
+        while k < self.orders.len() {
+            let o = &self.orders[k];
+            let now = match (o.stop, o.limit) {
+                (None, None) => true,
+                (Some(s), _) => if o.long { b.o >= s } else { b.o <= s },
+                (_, Some(l)) => if o.long { b.o <= l } else { b.o >= l },
+            };
+            if now {
+                let o = self.orders.remove(k);
+                self.fill(o, b.o, i, b.t);
+            } else {
+                k += 1;
+            }
+        }
+        // 残りは、足の途中で届いたものを、届く順に1つずつ。cur はいまの値段、
+        // up / dn は「このあと必ず届く」と言える高値・安値(先に付いていたかもしれない高値では、利益を確定させない)
+        let (mut cur, mut up, mut dn) = (b.o, b.h, b.l);
+        while let Some((px, hit)) = self.next_hit(b, cur, up, dn) {
+            if px < cur {
+                up = b.c.max(px);
+            } else if px > cur {
+                dn = b.c.min(px);
+            }
+            cur = px;
+            match hit {
+                Hit::Exit => self.close(px, i, b.t, false),
+                Hit::Order(k) => {
+                    let o = self.orders.remove(k);
+                    self.fill(o, px, i, b.t);
                 }
             }
         }
-        self.drop_exits();
+        // 持っているのと同じ向きの注文は、届いても積み増さずに消える
         if self.pos != 0.0 {
             let long = self.pos > 0.0;
-            let live = || self.exits.iter().filter(|x| x.live);
-            // 届いたもののうち、先に当たるもの(買いなら一番高い逆指値・一番安い指値)
-            let stop = live().filter_map(|x| x.stop).filter(|s| if long { b.l <= *s } else { b.h >= *s }).reduce(|x, y| if long { x.max(y) } else { x.min(y) });
-            let limit = live().filter_map(|x| x.limit).filter(|l| if long { b.h >= *l } else { b.l <= *l }).reduce(|x, y| if long { x.min(y) } else { x.max(y) });
-            // 足の途中で建てた場合は、始値ではなく建値より良くはならない
-            let from = if self.entry_i == i { self.avg } else { b.o };
-            if let Some(s) = stop {
-                self.close(if long { from.min(s) } else { from.max(s) }, i, b.t, false);
-            } else if let Some(l) = limit {
-                self.close(if long { from.max(l) } else { from.min(l) }, i, b.t, false);
-            }
+            self.orders.retain(|o| o.net || o.long != long || !o.stop.map(|s| if long { b.h >= s } else { b.l <= s }).or(o.limit.map(|l| if long { b.l <= l } else { b.h >= l })).unwrap_or(true));
         }
+        self.drop_exits();
     }
 
+    /// 足の途中で、次に届く注文か手じまい。届く順が分からないときは、不利な側(逆指値)を先にする
+    fn next_hit(&self, b: &Bar, cur: f64, up: f64, dn: f64) -> Option<(f64, Hit)> {
+        // (値段, 下へ動いて届くものか, 何が)
+        let mut c: Vec<(f64, bool, Hit)> = Vec::new();
+        // 逆指値は足の幅に入っていれば、指値は「このあと必ず届く」ときだけ、届いたとみなす
+        let mut add = |buy: bool, stop: Option<f64>, limit: Option<f64>, hit: Hit| {
+            if let Some(s) = stop {
+                if buy && (b.h >= s || s <= cur) {
+                    c.push((cur.max(s), false, hit));
+                } else if !buy && (b.l <= s || s >= cur) {
+                    c.push((cur.min(s), true, hit));
+                }
+            }
+            if let Some(l) = limit {
+                if buy && (dn <= l || l >= cur) {
+                    c.push((cur.min(l), true, hit));
+                } else if !buy && (up >= l || l <= cur) {
+                    c.push((cur.max(l), false, hit));
+                }
+            }
+        };
+        let long = self.pos > 0.0;
+        if self.pos != 0.0 {
+            for x in self.exits.iter().filter(|x| x.live) {
+                add(!long, x.stop, x.limit, Hit::Exit);
+            }
+        }
+        for (k, o) in self.orders.iter().enumerate() {
+            if self.pos == 0.0 || o.net || o.long != long {
+                add(o.long, o.stop, o.limit, Hit::Order(k));
+            }
+        }
+        // 持っているときは不利な側から。持っていないときは、先に出した注文の側から
+        let down = if self.pos != 0.0 { if c.iter().any(|x| x.1 == long) { long } else { !long } } else { c.first()?.1 };
+        c.into_iter().filter(|x| x.1 == down).reduce(|x, y| if if down { y.0 > x.0 } else { y.0 < x.0 } { y } else { x }).map(|x| (x.0, x.2))
+    }
+
+    /// 含み損益を入れた資産。建てたときの手数料は、手じまう前でも引いておく
     fn equity_at(&self, close: f64) -> f64 {
-        self.realized + self.pos * (close - self.avg)
+        self.realized + self.pos * (close - self.avg) - self.comm * self.pos.abs() * self.avg
     }
 }
 
@@ -1124,6 +1210,18 @@ impl<'a> Interp<'a> {
         })
     }
 
+    /// 足ごとに変わる値(close や ta.sma(…) など)を使った式か
+    fn moves(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Ident(n) => self.builtin_series(n, 0).is_some() || self.vars.contains_key(n),
+            Expr::Unary(_, x) => self.moves(x),
+            Expr::Binary(_, x, y) => self.moves(x) || self.moves(y),
+            Expr::Ternary(x, y, z) => self.moves(x) || self.moves(y) || self.moves(z),
+            Expr::Index { .. } | Expr::Call { .. } => true,
+            _ => false,
+        }
+    }
+
     fn true_range(&self, i: usize) -> f64 {
         let b = &self.bars[i];
         if i == 0 {
@@ -1160,6 +1258,10 @@ impl<'a> Interp<'a> {
                 }
                 if let (Val::Str(x), Val::Str(y), "+") = (&a, &b, *op) {
                     return Ok(Val::Str(format!("{x}{y}")));
+                }
+                if matches!(*op, "==" | "!=") && matches!((&a, &b), (Val::Str(_), Val::Str(_))) {
+                    let same = matches!((&a, &b), (Val::Str(x), Val::Str(y)) if x == y);
+                    return Ok(Val::Bool(same == (*op == "==")));
                 }
                 if let (Val::Color(x), Val::Color(y)) = (&a, &b) {
                     return Ok(Val::Bool((x == y) == (*op == "==")));
@@ -1255,7 +1357,10 @@ impl<'a> Interp<'a> {
             "log" => return n(a.num(0, "number").ln()),
             "log10" => return n(a.num(0, "number").log10()),
             "exp" => return n(a.num(0, "number").exp()),
-            "sign" => return n(a.num(0, "number").signum()),
+            "sign" => {
+                let x = a.num(0, "number");
+                return n(if x == 0.0 { 0.0 } else { x.signum() });
+            }
             "round" => {
                 let k = 10f64.powi(a.num_or(1, "precision", 0.0) as i32);
                 return n((a.num(0, "number") * k).round() / k);
@@ -1314,7 +1419,9 @@ impl<'a> Interp<'a> {
             "input" | "input.int" | "input.float" | "input.bool" | "input.source" | "input.string" | "input.color" | "input.price" | "input.timeframe" => {
                 let def = a.get(0, "defval").cloned().unwrap_or(Val::Na);
                 let is_bool = matches!(def, Val::Bool(_));
-                if name == "input.source" || !matches!(def, Val::Num(_) | Val::Bool(_)) || (name == "input" && a.pos.len() > 1 && matches!(a.pos[1], Val::Num(_))) {
+                // input(close) のように値動きを渡したものは、数の入力ではなく「どの値を使うか」
+                let series = name == "input" && arg_exprs.iter().find(|(k, _)| k.as_deref() == Some("defval")).or(arg_exprs.first().filter(|(k, _)| k.is_none())).is_some_and(|(_, e)| self.moves(e));
+                if series || name == "input.source" || !matches!(def, Val::Num(_) | Val::Bool(_)) || (name == "input" && a.pos.len() > 1 && matches!(a.pos[1], Val::Num(_))) {
                     return Ok(def);
                 }
                 let idx = match self.input_map.get(&key) {
@@ -1425,7 +1532,9 @@ impl<'a> Interp<'a> {
                     let qty_type = match a.str(99, "default_qty_type").as_deref() {
                         Some("fixed") => 1,
                         Some("cash") => 2,
-                        _ => 0,
+                        Some(_) => 0,
+                        // 種類を書かずに数だけ書いたときは、Pine と同じく「数量」
+                        None => a.get(99, "default_qty_value").is_some() as u8,
                     };
                     let qty_val = a.num_or(99, "default_qty_value", if qty_type == 0 { 100.0 } else { 1.0 });
                     let comm = a.num_or(99, "commission_value", 0.0) / 100.0;
@@ -1466,8 +1575,9 @@ impl<'a> Interp<'a> {
                         // 値がまだ決まっていない逆指値・指値を、成行にしてしまわない
                         let ready = !(want_limit || want_stop) || limit.is_some() || stop.is_some();
                         // すでに同じ向きで持っているときは積み増さない
-                        if ready && (st.pos == 0.0 || (st.pos > 0.0) != long) {
-                            st.orders.push(Entry { id: oid, long, qty, stop, limit, at: i });
+                        let net = full == "strategy.order";
+                        if ready && (net || st.pos == 0.0 || (st.pos > 0.0) != long) {
+                            st.orders.push(Entry { id: oid, long, qty, stop, limit, at: i, net });
                         }
                     }
                     "strategy.close" | "strategy.close_all" => {
@@ -1578,8 +1688,11 @@ impl<'a> Interp<'a> {
                         s.acc = 0.0;
                         s.acc2 = 0.0;
                     }
-                    s.acc += (bar.h + bar.l + bar.c) / 3.0 * bar.v;
-                    s.acc2 += bar.v;
+                    let x = if a.get(0, "source").is_some() { a.num(0, "source") } else { (bar.h + bar.l + bar.c) / 3.0 };
+                    if !x.is_nan() {
+                        s.acc += x * bar.v;
+                        s.acc2 += bar.v;
+                    }
                     Val::Num(s.acc / s.acc2)
                 }
                 "crossover" | "crossunder" | "cross" => {
@@ -1598,7 +1711,8 @@ impl<'a> Interp<'a> {
                 "rising" | "falling" => {
                     let (x, len) = (a.num(0, "source"), a.len(1, "length"));
                     rec(&mut s.a, at, x);
-                    let ok = win(&s.a, i, len + 1).is_some_and(|w| w.windows(2).all(|p| if name == "rising" { p[1] > p[0] } else { p[1] < p[0] }));
+                    // いまの値が、前の len 本のどれよりも高い(低い)か。途中で下がっていてもよい
+                    let ok = win(&s.a, i, len + 1).is_some_and(|w| w[..len].iter().all(|p| if name == "rising" { x > *p } else { x < *p }));
                     Val::Bool(ok)
                 }
                 "barssince" => {
@@ -1667,7 +1781,7 @@ impl<'a> Interp<'a> {
                             let sy: f64 = w.iter().sum();
                             let sxy: f64 = w.iter().enumerate().map(|(k, y)| k as f64 * y).sum();
                             let slope = (nf * sxy - sx * sy) / (nf * sxx - sx * sx);
-                            (sy - slope * sx) / nf + slope * (nf - 1.0)
+                            (sy - slope * sx) / nf + slope * (nf - 1.0 - a.num_or(2, "offset", 0.0))
                         }
                         None => NAN,
                     })
@@ -2110,6 +2224,77 @@ mod tests {
             assert!(compile(src).unwrap().run(&b, &[]).is_err(), "{src}");
         }
         compile("strategy(\"t\", pyramiding=0, slippage=0)\nstrategy.exit(\"x\", \"L\", qty_percent=100, stop=1)").unwrap().run(&b, &[]).unwrap();
+    }
+
+    /// 1本目で出した注文が、2本目でどう約定するか: (買いか, 建値, 手じまいの値, まだ持っているか)
+    fn second_bar(b: [f64; 4], first: &str) -> Vec<(bool, f64, f64, bool)> {
+        let mk = |t: i64, [o, h, l, c]: [f64; 4]| Bar { t, o, h, l, c, v: 1.0, buy: None };
+        let bars = [mk(0, [10.0; 4]), mk(1, b)];
+        let src = format!("strategy(\"t\", default_qty_type=strategy.fixed, default_qty_value=1)\nif bar_index == 0\n    {}\n", first.replace('|', "\n    "));
+        compile(&src).unwrap().run(&bars, &[]).unwrap().backtest.unwrap().trades.iter().map(|t| (t.long, t.entry, t.exit, t.open)).collect()
+    }
+
+    #[test]
+    fn same_bar_exits_do_not_look_back() {
+        let buy = "strategy.entry(\"L\", strategy.long, limit=9)|strategy.exit(\"x\", \"L\", limit=10.4)";
+        // 始値10 → 高値10.5 → 安値8.9 の順だったかもしれないので、9 で買ったあと 10.4 で売れたことにはしない
+        assert_eq!(second_bar([10.0, 10.5, 8.9, 9.2], buy), vec![(true, 9.0, 9.2, true)]);
+        // 終値がその上なら、買ったあとに必ず通っている
+        assert_eq!(second_bar([10.0, 10.6, 8.9, 10.5], buy), vec![(true, 9.0, 10.4, false)]);
+        // 売りも同じ
+        let sell = "strategy.entry(\"S\", strategy.short, limit=11)|strategy.exit(\"x\", \"S\", limit=9.6)";
+        assert_eq!(second_bar([10.0, 11.1, 9.5, 10.8], sell), vec![(false, 11.0, 10.8, true)]);
+        // 上抜けで買ったときの、その上の利食いは必ず通っている。損切りは不利な側なので当たったことにする
+        assert_eq!(second_bar([10.0, 12.0, 9.8, 11.0], "strategy.entry(\"L\", strategy.long, stop=11)|strategy.exit(\"x\", \"L\", limit=11.5)"), vec![(true, 11.0, 11.5, false)]);
+        assert_eq!(second_bar([10.0, 12.0, 9.8, 11.0], "strategy.entry(\"L\", strategy.long, stop=11)|strategy.exit(\"x\", \"L\", limit=11.5, stop=10)"), vec![(true, 11.0, 10.0, false)]);
+    }
+
+    #[test]
+    fn own_exit_comes_before_a_farther_reversal() {
+        let long = "strategy.entry(\"L\", strategy.long)|";
+        // 10 で買い、損切り 9.5、8 で売りの逆指値。10 → 7 と下がれば、先に 9.5 で切れてから 8 で売る
+        let t = second_bar([10.0, 10.0, 7.0, 7.0], &format!("{long}strategy.exit(\"x\", \"L\", stop=9.5)|strategy.entry(\"S\", strategy.short, stop=8)"));
+        assert_eq!(t, vec![(true, 10.0, 9.5, false), (false, 8.0, 7.0, true)]);
+        // 利食い 11、12 で売りの指値。13 まで上がれば、11 で利食ってから 12 で売る
+        let t = second_bar([10.0, 13.0, 10.0, 12.5], &format!("{long}strategy.exit(\"x\", \"L\", limit=11)|strategy.entry(\"S\", strategy.short, limit=12)"));
+        assert_eq!(t, vec![(true, 10.0, 11.0, false), (false, 12.0, 12.5, true)]);
+        // 売りの注文の方が近ければ、そちらが先
+        let t = second_bar([10.0, 10.0, 7.0, 7.0], &format!("{long}strategy.exit(\"x\", \"L\", stop=8)|strategy.entry(\"S\", strategy.short, stop=9)"));
+        assert_eq!(t, vec![(true, 10.0, 9.0, false), (false, 9.0, 7.0, true)]);
+    }
+
+    #[test]
+    fn commission_order_and_default_quantity() {
+        let mk = |t: i64, c: f64| Bar { t, o: c, h: c, l: c, c, v: 1.0, buy: None };
+        let bars: Vec<Bar> = (0..5).map(|i| mk(i, 100.0)).collect();
+        let run = |src: &str| compile(src).unwrap().run(&bars, &[]).unwrap().backtest.unwrap();
+        // 建てた時点で、片道の手数料は資産から引かれている
+        let bt = run("strategy(\"t\", initial_capital=1000, default_qty_type=strategy.fixed, default_qty_value=5, commission_value=1)\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long)\nif bar_index == 2\n    strategy.close(\"L\")\n");
+        assert_eq!(bt.equity, vec![1000.0, 995.0, 995.0, 990.0, 990.0]);
+        // strategy.order は差し引き: 10 買って 10 売ると、持ち高は無くなる。4 だけ売れば 6 残る
+        let order = |sell: f64| run(&format!("strategy(\"t\")\nif bar_index == 0\n    strategy.order(\"a\", strategy.long, qty=10)\nif bar_index == 1\n    strategy.order(\"b\", strategy.short, qty={sell})\n")).trades.iter().map(|t| (t.long, t.qty, t.open)).collect::<Vec<_>>();
+        assert_eq!(order(10.0), vec![(true, 10.0, false)]);
+        assert_eq!(order(4.0), vec![(true, 4.0, false), (true, 6.0, true)]);
+        assert_eq!(order(15.0), vec![(true, 10.0, false), (false, 5.0, true)]);
+        // 種類を書かない default_qty_value は数量
+        assert_eq!(run("strategy(\"t\", default_qty_value=10)\nstrategy.entry(\"L\", strategy.long)\n").trades[0].qty, 10.0);
+    }
+
+    #[test]
+    fn pine_details() {
+        let b = bars(60);
+        let run = |src: &str, inputs: &[f64]| compile(src).unwrap().run(&b, inputs).unwrap();
+        let p = run("d = \"a\"\nplot(d == \"a\" ? 1 : 0)\nplot(d != \"b\" ? 1 : 0)\nplot(strategy.long == strategy.short ? 1 : 0)\nplot(math.sign(0))\nplot(ta.linreg(close, 5, 1))\nplot(ta.linreg(close, 5))\nplot(ta.vwap(open))\nplot(ta.rising(close, 3) ? 1 : 0)", &[]).output.plots;
+        assert_eq!((p[0].values[9], p[1].values[9], p[2].values[9], p[3].values[9]), (1.0, 1.0, 0.0, 0.0));
+        let line = |k: usize| { let y: Vec<f64> = (0..5).map(|j| b[5 + j].c).collect(); let m = y.iter().sum::<f64>() / 5.0; let s = y.iter().enumerate().map(|(j, v)| (j as f64 - 2.0) * v).sum::<f64>() / 10.0; m + s * (k as f64 - 2.0) };
+        assert!((p[4].values[9] - line(3)).abs() < 1e-9 && (p[5].values[9] - line(4)).abs() < 1e-9);
+        assert!((p[6].values[0] - b[0].o).abs() < 1e-9);
+        for i in 3..60 {
+            assert_eq!(p[7].values[i] == 1.0, (1..4).all(|k| b[i].c > b[i - k].c), "{i}");
+        }
+        // input(close) は入力欄にならず、設定を開いても足ごとの値のまま
+        let r = run("src = input(close, title=\"元\")\nn = input(3, \"期間\")\nplot(src)\nplot(n)", &[5.0]);
+        assert_eq!((r.inputs.len(), r.output.plots[0].values[7], r.output.plots[1].values[7]), (1, b[7].c, 5.0));
     }
 
     #[test]
