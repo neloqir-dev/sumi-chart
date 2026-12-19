@@ -90,8 +90,13 @@ impl Tf {
             Tf::Mo1 => ("1mo", "max", "6mo", None),
         }
     }
-    /// 更新のとき、gap(最後に持っている足からの経過ミリ秒)を埋められる範囲。None なら最初から取り直す
-    fn yahoo_update(self, gap: i64) -> Option<&'static str> {
+    /// 最後の足が閉じてからも新しい足が無いとみなす長さ。ここまで空いたら、抜けが無いか広めに1度だけ見る
+    fn quiet(self) -> i64 {
+        self.ms().max(120_000)
+    }
+    /// 更新のとき、gap(最後に持っている足からの経過ミリ秒)を埋められる範囲。None なら最初から取り直す。
+    /// whole は「最後の足まで抜けなく持っている」と確かめてあるとき
+    fn yahoo_update(self, gap: i64, whole: bool) -> Option<&'static str> {
         const DAY: i64 = 86_400_000;
         let (_, first, update, _) = self.yahoo();
         let days = |r: &str| match r {
@@ -104,6 +109,11 @@ impl Tf {
             "730d" => 730,
             _ => i64::MAX / DAY,
         };
+        if whole {
+            return Some(update);
+        }
+        // "1d" は直近24時間ではなく「今日の分」。日付をまたいだ抜けは埋まらない
+        let update = if update == "1d" && gap >= self.quiet() { "5d" } else { update };
         // 範囲の端は営業日で数えられるので、1日の余裕をみる
         [update, "5d", "1mo", first].into_iter().find(|r| days(r) >= days(update) && days(r) <= days(first) && gap < (days(r) - 1).max(1).saturating_mul(DAY))
     }
@@ -220,6 +230,10 @@ pub struct Feed {
     fill_from: Option<i64>,
     /// いま取りに行っている抜けの始まり(失敗したら、もう一度取りに行く)
     filling: Option<i64>,
+    /// この時刻の足までは、抜けなく持っていると確かめた
+    whole_at: Option<i64>,
+    /// いま確かめに行っている足
+    asked: Option<i64>,
     next_poll: f64,
     last_used: f64,
     busy: bool,
@@ -257,7 +271,7 @@ impl Feed {
     }
 
     fn empty(now: f64) -> Self {
-        Feed { bars: Vec::new(), version: 1, status: Status::Loading, no_more: false, loading_more: false, coarse_before: None, capped: false, stale: None, updated_ms: 0, older_after: 0.0, ws: None, ws_fails: 0, ws_after: 0.0, ws_heard: now, fails: 0, fill_from: None, filling: None, next_poll: now + 15.0, last_used: now, busy: false }
+        Feed { bars: Vec::new(), version: 1, status: Status::Loading, no_more: false, loading_more: false, coarse_before: None, capped: false, stale: None, updated_ms: 0, older_after: 0.0, ws: None, ws_fails: 0, ws_after: 0.0, ws_heard: now, fails: 0, fill_from: None, filling: None, whole_at: None, asked: None, next_poll: now + 15.0, last_used: now, busy: false }
     }
 }
 
@@ -346,7 +360,38 @@ fn parse_binance(v: &Value) -> Vec<Bar> {
         .unwrap_or_default()
 }
 
-fn parse_yahoo(v: &Value) -> Result<Vec<Bar>, String> {
+/// Yahoo は最後に「いまの値段」だけの行を付けてくる。それを、いま動いている足に取り込む。
+/// tf は受け取った足の長さ、close は取引が終わる時刻(分からなければ None)
+fn fold_live(bars: &mut Vec<Bar>, tf: Tf, close: Option<i64>) {
+    const H: i64 = 3_600_000;
+    let n = bars.len();
+    if n < 2 {
+        return;
+    }
+    let (p, b) = (bars[n - 2], bars[n - 1]);
+    let end = tf.end(p.t);
+    let flat = b.o == b.h && b.h == b.l && b.l == b.c && b.v == 0.0;
+    let same = match tf {
+        Tf::D1 => tf.bucket(p.t) == tf.bucket(b.t),
+        // 夏時間の切り替わりでは、次の週・月の始まりが1時間ずれる
+        Tf::W1 | Tf::Mo1 => b.t < end - 2 * H,
+        // 取引の終わりちょうどに付く行は、新しい足ではなく最後の値段
+        _ => b.t < end || (b.t == end && flat && (p.v > 0.0 || close.is_some_and(|c| b.t >= c))),
+    };
+    if same {
+        bars.pop();
+        bars[n - 2] = Bar { h: p.h.max(b.h), l: p.l.min(b.l), c: b.c, v: p.v.max(b.v), ..p };
+        return;
+    }
+    // 新しい足の最初の行: 時刻を足の始まりにそろえる
+    bars[n - 1].t = match tf {
+        Tf::Mo1 => tf.start(b.t + 24 * H) - (tf.start(p.t + 24 * H) - p.t),
+        Tf::D1 => b.t,
+        _ => p.t + (b.t - p.t) / tf.ms() * tf.ms(),
+    };
+}
+
+fn parse_yahoo(v: &Value, tf: Tf) -> Result<Vec<Bar>, String> {
     let r = &v["chart"]["result"][0];
     let (Some(ts), q) = (r["timestamp"].as_array(), &r["indicators"]["quote"][0]) else {
         return Err(v["chart"]["error"]["description"].as_str().unwrap_or("この時間足のデータがありません").to_string());
@@ -359,6 +404,7 @@ fn parse_yahoo(v: &Value) -> Result<Vec<Bar>, String> {
         }
     }
     out.sort_by_key(|b| b.t);
+    fold_live(&mut out, tf, r["meta"]["currentTradingPeriod"]["regular"]["end"].as_i64().map(|s| s * 1000));
     Ok(out)
 }
 
@@ -405,7 +451,8 @@ impl Hub {
     }
 
     /// at: Older なら「これより前」、Merge なら「この足から後ろ」の時刻
-    fn fetch(&self, key: &Key, mode: Mode, at: Option<i64>) {
+    /// whole: at の足まで抜けなく持っていると確かめてある
+    fn fetch(&self, key: &Key, mode: Mode, at: Option<i64>, whole: bool) {
         let (sym, tf) = key.clone();
         let gap = match (&mode, at) {
             (Mode::Merge, Some(from)) => (crate::now_ms() - from).max(0),
@@ -431,8 +478,10 @@ impl Hub {
                 });
             }
             "MT5" => {
-                let mode = if gap / tf.ms() > 4900 { Mode::Initial } else { mode };
-                let limit = if matches!(mode, Mode::Merge) { gap / tf.ms() + 3 } else { 5000 };
+                // MT5 が止まっているあいだは、何度聞いても同じ足が返る。1度確かめたら、最後の数本だけ見る
+                let want = if whole { (gap / tf.ms() + 3).min(50) } else { gap / tf.ms() + 3 };
+                let mode = if want > 4900 && !older { Mode::Initial } else { mode };
+                let limit = if matches!(mode, Mode::Merge) { want } else { 5000 };
                 let mut url = self.mt5_url(&format!("bars?symbol={}&tf={}&limit={limit}", enc(code(&sym)), tf.mt5()));
                 if let Some(e) = at.filter(|_| older) {
                     url += &format!("&before={}", e + 1);
@@ -460,7 +509,7 @@ impl Hub {
                 // Yahoo は時間足を直近の約2年(分足は60日)しか出さない。それより前は日足でつなぐ
                 let url = self.yahoo_url(&sym, "1d", "all");
                 get(url, &self.ctx, move |res| {
-                    let _ = tx.send(match res.and_then(|v| parse_yahoo(&v)) {
+                    let _ = tx.send(match res.and_then(|v| parse_yahoo(&v, Tf::D1)) {
                         Ok(bars) => Msg::Bars(k, bars, mode),
                         Err(e) => Msg::Fail(k, e, true),
                     });
@@ -468,11 +517,16 @@ impl Hub {
             }
             "YAHOO" => {
                 let (interval, first, _, agg) = tf.yahoo();
-                let range = if matches!(mode, Mode::Merge) { tf.yahoo_update(gap) } else { None };
+                let base = match tf {
+                    Tf::M3 => Tf::M1,
+                    Tf::H2 | Tf::H4 => Tf::H1,
+                    t => t,
+                };
+                let range = if matches!(mode, Mode::Merge) { tf.yahoo_update(gap, whole) } else { None };
                 let (merge, mode) = if range.is_some() { (true, mode) } else { (false, Mode::Initial) };
                 let url = self.yahoo_url(&sym, interval, range.unwrap_or(first));
                 get(url, &self.ctx, move |res| {
-                    let _ = tx.send(match res.and_then(|v| parse_yahoo(&v)) {
+                    let _ = tx.send(match res.and_then(|v| parse_yahoo(&v, base)) {
                         Ok(mut bars) => {
                             if let Some(p) = agg {
                                 bars = sumi_core::aggregate(&bars, p);
@@ -516,7 +570,7 @@ impl Hub {
             }
             feed.no_more = true;
         } else {
-            self.fetch(key, Mode::Initial, None);
+            self.fetch(key, Mode::Initial, None, false);
             feed.busy = true;
             feed.no_more = match source(&key.0) {
                 "BINANCE" | "MT5" => false,
@@ -535,7 +589,7 @@ impl Hub {
         }
         fd.loading_more = true;
         let end = fd.bars[0].t - 1;
-        self.fetch(key, Mode::Older, Some(end));
+        self.fetch(key, Mode::Older, Some(end), false);
     }
 
     pub fn retry(&mut self, key: &Key) {
@@ -569,6 +623,7 @@ impl Hub {
                     fd.fill_from = fd.fill_from.or(fd.bars.last().map(|b| b.t));
                 }
                 (fd.ws_after, fd.next_poll, fd.ws_heard, fd.busy) = (now, now, now, false);
+                (fd.whole_at, fd.asked) = (None, None);
             }
         }
         while let Ok(msg) = self.rx.try_recv() {
@@ -580,6 +635,12 @@ impl Hub {
                 Msg::Stale(..) => {}
                 Msg::Bars(key, bars, mode) => {
                     let Some(fd) = self.feeds.get_mut(&key) else { continue };
+                    // 最後の数本だけ聞いたのに、持っている足とつながらない: そのあいだに MT5 が動き出した。広く取り直す
+                    if matches!(mode, Mode::Merge) && source(&key.0) == "MT5" && apart(&fd.bars, &bars) && fd.whole_at.take().is_some() {
+                        (fd.busy, fd.next_poll) = (false, now);
+                        continue;
+                    }
+                    let mut changed = true;
                     if !matches!(mode, Mode::Older) {
                         fd.busy = false;
                         fd.fails = 0;
@@ -608,6 +669,8 @@ impl Hub {
                                         fd.no_more = !(key.1.intraday() && key.1.ms() >= 300_000);
                                     }
                                 }
+                                fd.asked = None;
+                                fd.whole_at = bars.last().map(|b| b.t).filter(|t| wall - t >= key.1.quiet());
                                 fd.bars = bars;
                                 fd.status = if source(&key.0) == "BINANCE" { Status::Loading } else { Status::Polling };
                             }
@@ -632,15 +695,18 @@ impl Hub {
                             }
                         }
                         Mode::Merge => {
+                            changed = false;
                             for b in bars {
-                                merge(&mut fd.bars, b, key.1);
+                                changed |= merge(&mut fd.bars, b, key.1);
                             }
+                            // 取りに行ったときから最後の足が変わっていなければ、ここまでは揃っている
+                            fd.whole_at = fd.asked.take().filter(|t| fd.bars.last().is_some_and(|b| b.t == *t)).or(fd.whole_at);
                             if fd.status == Status::Loading {
                                 fd.status = Status::Polling;
                             }
                         }
                     }
-                    fd.version += 1;
+                    fd.version += changed as u64;
                 }
                 Msg::Capped(key) => {
                     if let Some(fd) = self.feeds.get_mut(&key) {
@@ -663,6 +729,7 @@ impl Hub {
                             // 間をのばしながら取り直す。足が出ているときは、止まっていることを画面に出す
                             fd.busy = false;
                             fd.fails += 1;
+                            (fd.whole_at, fd.asked) = (None, None);
                             fd.fill_from = fd.filling.take().or(fd.fill_from);
                             fd.next_poll = now + if source(&key.0) == "MT5" { 3.0 } else { backoff(fd.fails) };
                             if fd.bars.is_empty() {
@@ -766,14 +833,17 @@ impl Hub {
                 fd.busy = true;
                 fd.filling = fill;
                 fd.next_poll = now + if mt5 { 1.5 } else if binance { 4.0 } else { 15.0 };
-                to_poll.push((key.clone(), fill.unwrap_or(last).min(last)));
+                let from = fill.unwrap_or(last).min(last);
+                let whole = fill.is_none() && fd.whole_at == Some(last);
+                fd.asked = (!whole && wall - last >= key.1.quiet()).then_some(last);
+                to_poll.push((key.clone(), from, whole));
             }
         }
-        for (key, from) in to_poll {
-            self.fetch(&key, Mode::Merge, Some(from));
+        for (key, from, whole) in to_poll {
+            self.fetch(&key, Mode::Merge, Some(from), whole);
         }
         for key in to_init {
-            self.fetch(&key, Mode::Initial, None);
+            self.fetch(&key, Mode::Initial, None, false);
         }
 
         if now >= self.next_quotes && !watch.is_empty() {
@@ -828,27 +898,39 @@ impl Hub {
 pub const MT5_WAITING: &str = "MT5 の受信待ち(手順はツールバーの MT5)";
 const MT5_NO_SERVER: &str = "sumi-serve に接続できません。MT5 のデータは sumi-serve 経由で受け取ります";
 
-/// 新しく届いた足を取り込む。同じ足なら置き換え、新しければ足す。
-fn merge(bars: &mut Vec<Bar>, b: Bar, tf: Tf) {
+/// 届いた足が、持っている足より後ろから始まっているか(あいだが抜けているかもしれない)
+fn apart(have: &[Bar], got: &[Bar]) -> bool {
+    matches!((have.last(), got.first()), (Some(a), Some(b)) if b.t > a.t)
+}
+
+/// 新しく届いた足を取り込む。同じ足なら置き換え、新しければ足す。中身が変わったら true
+fn merge(bars: &mut Vec<Bar>, b: Bar, tf: Tf) -> bool {
     let bucket = tf.bucket(b.t);
-    match bars.last() {
-        None => bars.push(b),
-        Some(last) if tf.bucket(last.t) == bucket => {
-            let t = last.t;
-            *bars.last_mut().unwrap() = Bar { t, ..b };
-        }
-        Some(last) if b.t > last.t => bars.push(b),
+    let same = |x: &Bar, y: &Bar| (x.t, x.o, x.h, x.l, x.c, x.v, x.buy) == (y.t, y.o, y.h, y.l, y.c, y.v, y.buy);
+    let put = |x: &mut Bar| {
+        // 足の途中の時刻で届いていたものは、始まりの時刻が分かったらそちらに直す
+        let new = Bar { t: x.t.min(b.t), ..b };
+        let changed = !same(x, &new);
+        *x = new;
+        changed
+    };
+    match bars.last_mut() {
+        Some(last) if tf.bucket(last.t) == bucket => return put(last),
+        Some(last) if b.t < last.t => {}
         _ => {
-            let pos = bars.partition_point(|x| tf.bucket(x.t) < bucket);
-            if pos < bars.len() && tf.bucket(bars[pos].t) == bucket {
-                let t = bars[pos].t;
-                bars[pos] = Bar { t, ..b };
-            } else if pos > 0 {
-                // 抜けていた足。いちばん古い足より前は、続いているか分からないので足さない
-                bars.insert(pos, b);
-            }
+            bars.push(b);
+            return true;
         }
     }
+    let pos = bars.partition_point(|x| tf.bucket(x.t) < bucket);
+    if pos < bars.len() && tf.bucket(bars[pos].t) == bucket {
+        return put(&mut bars[pos]);
+    }
+    // 抜けていた足。いちばん古い足より前は、続いているか分からないので足さない
+    if pos > 0 {
+        bars.insert(pos, b);
+    }
+    pos > 0
 }
 
 #[cfg(test)]
@@ -874,14 +956,19 @@ mod tests {
     fn gaps_are_covered() {
         const DAY: i64 = 86_400_000;
         // 空いた長さに合わせて、取る範囲を広げる
-        assert_eq!(Tf::M15.yahoo_update(3_600_000), Some("1d"));
-        assert_eq!(Tf::M15.yahoo_update(3 * DAY), Some("5d"));
-        assert_eq!(Tf::M15.yahoo_update(10 * DAY), Some("1mo"));
-        assert_eq!(Tf::M15.yahoo_update(100 * DAY), None);
-        assert_eq!(Tf::M1.yahoo_update(20 * DAY), None);
-        assert_eq!(Tf::H1.yahoo_update(DAY), Some("5d"));
-        assert_eq!(Tf::D1.yahoo_update(60 * DAY), Some("all"));
-        assert_eq!(Tf::W1.yahoo_update(20 * DAY), Some("3mo"));
+        assert_eq!(Tf::M15.yahoo_update(600_000, false), Some("1d"));
+        // 一晩閉じていた: "1d" は今日の分だけなので、昨日の残りが抜ける
+        assert_eq!(Tf::M15.yahoo_update(12 * 3_600_000, false), Some("5d"));
+        // 確かめたあとは、軽い取り方に戻す
+        assert_eq!(Tf::M15.yahoo_update(3 * DAY, true), Some("1d"));
+        assert_eq!(Tf::M15.yahoo_update(3 * DAY, false), Some("5d"));
+        assert_eq!(Tf::M1.yahoo_update(12 * 3_600_000, false), Some("5d"));
+        assert_eq!(Tf::M15.yahoo_update(10 * DAY, false), Some("1mo"));
+        assert_eq!(Tf::M15.yahoo_update(100 * DAY, false), None);
+        assert_eq!(Tf::M1.yahoo_update(20 * DAY, false), None);
+        assert_eq!(Tf::H1.yahoo_update(DAY, false), Some("5d"));
+        assert_eq!(Tf::D1.yahoo_update(60 * DAY, false), Some("all"));
+        assert_eq!(Tf::W1.yahoo_update(20 * DAY, false), Some("3mo"));
         assert!(backoff(1) < backoff(3) && backoff(50) <= 60.0);
         // 足の始まり: 2024-01-03(水) → 週は 1/1(月)、月は 1/1
         let wed = 1_704_240_000_000 + 5 * 3_600_000;
@@ -891,6 +978,44 @@ mod tests {
         // Binance は、買い手から仕掛けた出来高も返す
         let v = serde_json::json!([[0, "1", "2", "0.5", "1.5", "10", 59999, "0", 5, "7", "0", "0"]]);
         assert_eq!(parse_binance(&v)[0].delta(), Some(4.0));
+    }
+
+    #[test]
+    fn yahoo_live_row_joins_the_forming_bar() {
+        const M: i64 = 60_000;
+        let row = |t: i64, o: f64, h: f64, l: f64, c: f64, v: f64| Bar { t, o, h, l, c, v, buy: None };
+        let full = |t: i64| row(t, 10.0, 12.0, 9.0, 11.0, 5.0);
+        let flat = |t: i64, c: f64| row(t, c, c, c, c, 0.0);
+        let fold = |tf: Tf, close: Option<i64>, mut b: Vec<Bar>| {
+            fold_live(&mut b, tf, close);
+            b.iter().map(|x| (x.t / M, x.h, x.c, x.v)).collect::<Vec<_>>()
+        };
+        // 1時間足の途中: 高値・出来高は残り、終値だけ新しくなる
+        assert_eq!(fold(Tf::H1, None, vec![full(0), full(60 * M), flat(94 * M, 13.0)]), vec![(0, 12.0, 11.0, 5.0), (60, 13.0, 13.0, 5.0)]);
+        // 次の足に入っていたら、時刻を足の始まりにそろえて足す(30分始まりの市場でも)
+        assert_eq!(fold(Tf::H1, None, vec![full(30 * M), flat(91 * M, 13.0)]), vec![(30, 12.0, 11.0, 5.0), (90, 13.0, 13.0, 0.0)]);
+        // 取引の終わりちょうどの行は、足にしない。ふつうに始まった足は残す
+        assert_eq!(fold(Tf::M15, None, vec![full(0), flat(15 * M, 13.0)]).len(), 1);
+        assert_eq!(fold(Tf::M15, None, vec![full(0), full(15 * M)]).len(), 2);
+        // 週足: 月曜の行と、今日だけの行。夏時間で1時間早く始まる次の週は、別の足
+        let day = 1440;
+        assert_eq!(fold(Tf::W1, None, vec![full(0), row((4 * day + 900) * M, 11.0, 11.5, 8.0, 10.5, 1.0)]), vec![(0, 12.0, 10.5, 5.0)]);
+        assert_eq!(fold(Tf::W1, None, vec![full(0), full((7 * day - 60) * M)]).len(), 2);
+        // 月足: 1/1 と 1/20 は同じ足、2/1 は別の足
+        let jan = 1_704_067_200_000 / M;
+        assert_eq!(fold(Tf::Mo1, None, vec![full(jan * M), full((jan + 19 * day) * M)]).len(), 1);
+        assert_eq!(fold(Tf::Mo1, None, vec![full(jan * M), full((jan + 31 * day) * M)]), vec![(jan, 12.0, 11.0, 5.0), (jan + 31 * day, 12.0, 11.0, 5.0)]);
+    }
+
+    #[test]
+    fn unchanged_bars_do_not_count_as_new() {
+        let b = |t: i64, c: f64| Bar { t, o: c, h: c, l: c, c, v: 1.0, buy: None };
+        let mut bars = vec![b(0, 1.0), b(90_000, 2.0)];
+        assert!(merge(&mut bars, b(60_000, 2.0), Tf::M1));
+        assert_eq!(bars[1].t, 60_000);
+        assert!(!merge(&mut bars, b(60_000, 2.0), Tf::M1));
+        assert!(!merge(&mut bars, b(0, 1.0), Tf::M1));
+        assert!(apart(&bars, &[b(120_000, 1.0)]) && !apart(&bars, &[b(60_000, 1.0)]));
     }
 
     #[test]

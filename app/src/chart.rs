@@ -358,8 +358,20 @@ fn spread(out: &mut IndicatorOutput, at: &[usize]) {
     }
 }
 
+/// 荒い足(日足)が coarse 本つないであるとき、指標をどこで分けて計算するか(0 は分けない)
+fn split_at(coarse: usize, n: usize, htf: Option<data::Tf>) -> usize {
+    if coarse < n && htf.is_none_or(|t| t.ms() < data::Tf::D1.ms()) { coarse } else { 0 }
+}
+
 /// 前半と後半で別々に計算した指標をつなぐ(n は前半の本数)
 fn join(a: IndicatorOutput, mut b: IndicatorOutput, n: usize) -> IndicatorOutput {
+    if a.bg.is_some() || b.bg.is_some() {
+        let m = b.plots.first().map(|p| p.values.len()).or(b.bg.as_ref().map(|g| g.len())).unwrap_or(0);
+        let mut g = a.bg.unwrap_or_default();
+        g.resize(n, [0; 4]);
+        g.append(&mut b.bg.take().unwrap_or_else(|| vec![[0; 4]; m]));
+        b.bg = Some(g);
+    }
     for (k, pb) in b.plots.iter_mut().enumerate() {
         let pa = a.plots.get(k);
         let mut v: Vec<f64> = pa.map(|p| p.values.clone()).unwrap_or_default();
@@ -501,7 +513,7 @@ impl Pane {
         self.y_manual = None;
     }
 
-    fn compute(ind: &IndCfg, raw: &[Bar], higher: Option<(Vec<Bar>, Vec<usize>)>, coarse: usize, cx: &mut Cx, key: u64) -> Cached {
+    fn compute(ind: &IndCfg, raw: &[Bar], higher: Option<(Vec<Bar>, Vec<usize>)>, cx: &mut Cx, key: u64) -> Cached {
         let bars = higher.as_ref().map(|h| &h.0[..]).unwrap_or(raw);
         let mut c = Cached { key, name: String::new(), overlay: false, out: IndicatorOutput::default(), err: None, inputs: Vec::new(), backtest: None };
         match &ind.kind {
@@ -513,9 +525,7 @@ impl Pane {
                 let ps: Vec<String> = def.params.iter().zip(&ind.params).filter(|(d, v)| d.name != indicators::SRC.name && !(id == "vwap" && **v == 0.0)).map(|(_, v)| format!("{}", (v * 1000.0).round() / 1000.0)).collect();
                 c.name = if ps.is_empty() { def.name.to_string() } else { format!("{} {}", def.name, ps.join(",")) };
                 c.overlay = def.overlay;
-                let run = |b: &[Bar]| indicators::compute(id, &ind.params, b, cx.th.up.to_array(), cx.th.down.to_array());
-                // 古い側が荒い足(日足)でつないであるときは、分けて計算する。混ぜると、境目のあとの平均などがずれる
-                c.out = if higher.is_none() && coarse > 0 && coarse < bars.len() { join(run(&bars[..coarse]), run(&bars[coarse..]), coarse) } else { run(bars) };
+                c.out = indicators::compute(id, &ind.params, bars, cx.th.up.to_array(), cx.th.down.to_array());
             }
             IndKind::Script(name) => {
                 c.name = name.clone();
@@ -607,12 +617,22 @@ impl Pane {
             };
             let key = hash_of((data_key, ind.params.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), src_hash, &ind.colors, ind.width.to_bits()));
             let htf = ind.tf.filter(|t| t.ms() > tf_ms);
+            // 古い側が荒い足(日足)でつないであるときは、分けて計算する。混ぜると、境目のあとの平均などがずれ、
+            // 売買の検証も日足の上で売買してしまう。日足より長い足にまとめるときは、混ざっていても正しい
+            let cut = split_at(coarse, raw.len(), htf);
+            let (head, body) = raw.split_at(cut);
             let older: &[Bar] = htf.and_then(|t| cx.feeds.get(&(sym.clone(), t))).map(|f| &f.bars[..]).unwrap_or(&[]);
             // 上位の足は、いまの足より前の分しか使わないので、古い方が増えたときだけ計算し直す
-            let key = hash_of((key, htf, older.first().map(|b| b.t), htf.map(|t| older.partition_point(|b| b.t < t.start(raw.first().map(|b| b.t).unwrap_or(0))))));
+            let key = hash_of((key, htf, older.first().map(|b| b.t), htf.map(|t| older.partition_point(|b| b.t < t.start(body.first().map(|b| b.t).unwrap_or(0)))), cut));
             if self.cache.get(&ind.uid).map(|c| c.key) != Some(key) {
-                let higher = htf.filter(|_| !raw.is_empty()).map(|t| higher_bars(raw, t, older));
-                let c = Self::compute(ind, raw, higher, coarse, cx, key);
+                let higher = htf.filter(|_| !body.is_empty()).map(|t| higher_bars(body, t, older));
+                let plain = higher.is_none();
+                let mut c = Self::compute(ind, body, higher, cx, key);
+                if cut > 0 {
+                    // 荒い側は、上位の足の指標と売買の検証では空けておく
+                    let a = if plain && c.backtest.is_none() && c.err.is_none() { Self::compute(ind, head, None, cx, key).out } else { IndicatorOutput::default() };
+                    c.out = join(a, std::mem::take(&mut c.out), cut);
+                }
                 self.cache.insert(ind.uid, c);
             }
         }
@@ -911,7 +931,7 @@ impl Pane {
         }
         if cx.active && !ui.ctx().egui_wants_keyboard_input() {
             let (del, esc, left, right) = ui.input(|i| (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
-            if del {
+            if del && !cx.lock && !cx.hide_draw {
                 if let Some((s, k)) = cx.selected.take() {
                     if let Some(list) = cx.drawings.get_mut(&s) {
                         if k < list.len() {
@@ -1459,7 +1479,8 @@ impl Pane {
             ui.set_min_width(210.0);
             let ctx_price = round_to(ctx_price, span);
             if ui.button(format!("{}  {}", t("ここにアラート", "Add alert at"), fmt_price(ctx_price))).clicked() {
-                let cond = if ctx_price >= last.c { AlertCond::Above } else { AlertCond::Below };
+                // リプレイ中や平均足では、画面の最後の足といまの値段が違う。鳴らすのはいまの値段なので、そちらで向きを決める
+                let cond = if ctx_price >= all.last().map_or(last.c, |b| b.c) { AlertCond::Above } else { AlertCond::Below };
                 cx.alerts.push(Alert { symbol: sym.clone(), price: ctx_price, cond, active: true, fired_at: None, last: None, id: crate::rand_id() });
                 ui.close();
             }
@@ -1847,6 +1868,15 @@ mod tests {
         assert_eq!(v[7], 10.0);
         let vol = |b: &[Bar]| indicators::compute("volume", &[3.0], b, [1; 4], [2; 4]);
         assert_eq!(join(vol(&bars[..5]), vol(&bars[5..]), 5).plots[0].colors.as_ref().map(|c| c.len()), Some(10));
+    }
+
+    #[test]
+    fn coarse_bars_stay_out_of_higher_timeframes() {
+        // 4時間足の指標は分ける。週足にまとめるときは、日足が混ざっていてもよい。全部が荒い足なら分けない
+        assert_eq!((split_at(5, 10, None), split_at(5, 10, Some(Tf::H4))), (5, 5));
+        assert_eq!((split_at(5, 10, Some(Tf::W1)), split_at(10, 10, None)), (0, 0));
+        let bg = |n: usize, c: u8| IndicatorOutput { bg: Some(vec![[c; 4]; n]), ..Default::default() };
+        assert_eq!(join(IndicatorOutput::default(), bg(2, 9), 3).bg, Some(vec![[0; 4], [0; 4], [0; 4], [9; 4], [9; 4]]));
     }
 
     #[test]
