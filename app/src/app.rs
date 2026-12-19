@@ -293,6 +293,8 @@ pub struct App {
     bulk_tfs: [bool; 11],
     bulk: Option<Value>,
     bulk_next: f64,
+    /// 取り寄せを頼めたと分かってから出す知らせ
+    bulk_note: Option<String>,
     /// 一括取り寄せに足す銘柄(分類とは別に、名前で指定)
     bulk_extra: String,
     /// リストへまとめて貼り付ける銘柄(開いているときだけ Some)
@@ -434,6 +436,7 @@ impl App {
             bulk_tfs: [false, false, false, true, true, true, true, true, true, true, true],
             bulk: None,
             bulk_next: 0.0,
+            bulk_note: None,
             bulk_extra: String::new(),
             list_paste: None,
             bt_sel: 0,
@@ -494,11 +497,10 @@ impl App {
         let mt5: Vec<&str> = added.iter().filter(|s| data::source(s) == "MT5").map(|s| data::code(s)).collect();
         self.bulk_add(&mt5);
         let name = self.s.lists[sel].name.clone();
-        self.toast(if mt5.is_empty() {
-            format!("{name} {} {} {}", t("に", "+"), added.len(), t("銘柄を追加しました", "symbols added"))
-        } else {
-            format!("{name} {} {} {}{}{} {}", t("に", "+"), added.len(), t("銘柄を追加。MT5 の", "symbols. Downloading history of"), mt5.len(), t("銘柄は過去の足を取り寄せます", " MT5 symbols"), t("(進み具合はツールバーの MT5)", "(see MT5 in the toolbar)"))
-        });
+        if !mt5.is_empty() {
+            self.bulk_note = Some(format!("MT5 {} {}", mt5.len(), t("銘柄の過去の足を取り寄せます(進み具合は MT5 の窓)", "symbols: downloading history (see the MT5 window)")));
+        }
+        self.toast(format!("{name} {} {} {}", t("に", "+"), added.len(), t("銘柄を追加しました", "symbols added")));
     }
 
     /// MT5 の銘柄を一括取り寄せに足す(過去の足まで全部)
@@ -545,7 +547,7 @@ impl App {
         let refs: Vec<&str> = mt5.iter().map(|s| s.as_str()).collect();
         self.bulk_add(&refs);
         let tail = if others > 0 { format!("{}{others}{}", t("(ほかの ", " ("), t(" 銘柄は Yahoo・Binance なので、開いたときに取ります)", " Yahoo/Binance symbols load when opened)")) } else { String::new() };
-        self.toast(format!("{name}: MT5 {} {}{tail}", mt5.len(), t("銘柄を取り寄せに入れました。進み具合はツールバーの MT5", "symbols queued. See MT5 in the toolbar")));
+        self.bulk_note = Some(format!("{name}: MT5 {} {}{tail}", mt5.len(), t("銘柄を取り寄せに入れました。進み具合は MT5 の窓", "symbols queued. See the MT5 window")));
     }
 
     /// カンマ・空白・改行で区切った銘柄を、1つずつ決める
@@ -1127,9 +1129,17 @@ impl App {
                         self.mt5_err = Some(e);
                     }
                 },
-                NetMsg::Bulk(res) => {
-                    if let Ok(v) = res {
-                        self.bulk = Some(v);
+                NetMsg::Bulk(res, asked) => {
+                    let note = if asked { self.bulk_note.take() } else { None };
+                    match res {
+                        Ok(v) => {
+                            self.bulk = Some(v);
+                            if let Some(n) = note {
+                                self.toast(n);
+                            }
+                        }
+                        Err(e) if asked => self.toast(format!("{}: {e}", t("MT5 の取り寄せを頼めませんでした(sumi-serve が動いているか確かめてください)", "Could not reach sumi-serve for the MT5 download"))),
+                        Err(_) => {}
                     }
                 }
                 NetMsg::Ai(res) => {

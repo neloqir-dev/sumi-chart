@@ -25,6 +25,8 @@ struct Series {
     updated: Option<Instant>,
     /// 裏での取り寄せを最後に頼んだ時(順番に回すため)
     tried: Option<Instant>,
+    /// 最後に読み書きした時(しばらく使っていないものをメモリから外すため)
+    used: Option<Instant>,
 }
 
 pub struct Store {
@@ -37,6 +39,7 @@ pub struct Store {
     quotes: HashMap<String, (f64, f64)>,
     symbols: Vec<[String; 3]>,
     ea_seen: Option<Instant>,
+    swept: Option<Instant>,
     bulk: Bulk,
     /// 細かい足(1・3・5分)も最古まで取るか。取らないときは直近 FINE_DAYS 日分だけ
     fine_full: bool,
@@ -157,7 +160,7 @@ impl Store {
     pub fn new(dir: PathBuf) -> Self {
         let bulk = Self::load_bulk(&dir);
         let fine_full = std::fs::read_to_string(dir.join("settings.txt")).is_ok_and(|s| s.lines().any(|l| l.trim() == "fine_full=1"));
-        let mut st = Store { dir, series: HashMap::new(), wants: HashMap::new(), warm: HashMap::new(), want_quotes: HashMap::new(), quotes: HashMap::new(), symbols: Vec::new(), ea_seen: None, bulk, fine_full, at_once: BULK_AT_ONCE };
+        let mut st = Store { dir, series: HashMap::new(), wants: HashMap::new(), warm: HashMap::new(), want_quotes: HashMap::new(), quotes: HashMap::new(), symbols: Vec::new(), ea_seen: None, bulk, fine_full, at_once: BULK_AT_ONCE, swept: None };
         if let Ok(txt) = std::fs::read_to_string(st.dir.join("symbols.txt")) {
             st.apply_symbols(&txt);
         }
@@ -383,7 +386,7 @@ impl Store {
     fn series(&mut self, sym: &str, tf: &str) -> &mut Series {
         let key = (sym.to_string(), tf.to_string());
         let dir = self.dir.clone();
-        self.series.entry(key).or_insert_with(|| {
+        let s = self.series.entry(key).or_insert_with(|| {
             let mut s = Series::default();
             if let Ok(raw) = std::fs::read(dir.join(file_name(sym, tf))) {
                 if raw.len() >= 1 && (raw.len() - 1) % 48 == 0 {
@@ -398,7 +401,17 @@ impl Store {
                 }
             }
             s
-        })
+        });
+        s.used = Some(Instant::now());
+        s
+    }
+
+    /// 前に見た銘柄の足をいつまでもメモリに持たないよう、age のあいだ使っていないものを外す(ファイルには残る)
+    fn sweep(&mut self, age: std::time::Duration) {
+        let old: Vec<(String, String)> = self.series.iter().filter(|(k, s)| !self.bulk.active.iter().any(|a| a.0 == **k) && s.used.is_none_or(|t| t.elapsed() >= age)).map(|(k, _)| k.clone()).collect();
+        for k in old {
+            self.release(&k);
+        }
     }
 
     fn save(dir: &PathBuf, sym: &str, tf: &str, s: &mut Series) {
@@ -457,6 +470,10 @@ impl Store {
 
     /// MT5 側に伝える「欲しいもの」。1行に1つ、タブ区切り
     fn want_text(&mut self) -> String {
+        if self.swept.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            self.swept = Some(Instant::now());
+            self.sweep(std::time::Duration::from_secs(600));
+        }
         self.wants.retain(|_, t| t.elapsed().as_secs() < WANT_SECS);
         self.want_quotes.retain(|_, t| t.elapsed().as_secs() < WANT_SECS);
         let keys: Vec<(String, String)> = self.wants.keys().cloned().collect();
@@ -665,15 +682,17 @@ fn json(req: tiny_http::Request, body: String) {
     crate::respond(req, 200, "application/json", body.into_bytes());
 }
 
-pub fn handle(mut req: tiny_http::Request, url: &str, store: &std::sync::Mutex<Store>, key: &Option<String>) {
-    if let Some(k) = key {
-        if !crate::header(&req, "X-Sumi-Key").is_some_and(|v| crate::same(v, k)) {
-            return text(req, 401, "合言葉が違います".into());
-        }
+pub fn handle(mut req: tiny_http::Request, url: &str, store: &std::sync::Mutex<Store>, gate: &crate::Gate) {
+    if let Some((code, why)) = crate::refuse(&req, gate) {
+        return text(req, code, why.into());
     }
     let path = url.split('?').next().unwrap_or("");
     let q = query(url);
     let get = |k: &str| q.get(k).cloned().unwrap_or_default();
+    // 銘柄の名前は MT5 へ渡すファイルの1行に入るので、行や列を足せる文字は受け付けない
+    if q.values().any(|v| v.chars().any(|c| c.is_control())) {
+        return text(req, 400, "使えない文字が入っています".into());
+    }
     let is_post = *req.method() == tiny_http::Method::Post;
     let mut body = String::new();
     if is_post {
@@ -856,6 +875,16 @@ mod tests {
         again.set_fine_full(true);
         assert_eq!(again.done_flag("EURUSD", "M1"), 0);
         assert!(Store::new(dir.clone()).fine_full);
+        // 使っていない足はメモリから外れ、次に読むときファイルから戻る
+        again.bulk = Bulk::default();
+        again.push("SILVER", "H1", vec![b(1000, 1.0), b(2000, 2.0)], false);
+        again.wants.insert(("SILVER".into(), "D1".into()), Instant::now());
+        again.series("SILVER", "D1");
+        again.sweep(std::time::Duration::from_secs(600));
+        assert!(again.series.contains_key(&("SILVER".to_string(), "H1".to_string())));
+        again.sweep(std::time::Duration::ZERO);
+        assert_eq!(again.series.keys().cloned().collect::<Vec<_>>(), [("SILVER".to_string(), "D1".to_string())]);
+        assert_eq!(again.series("SILVER", "H1").bars.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(decode("%23AAPL+x%2"), "#AAPL x%2");
         assert_eq!(query("/mt5/bars?symbol=EURUSD%2B&tf=H1")["symbol"], "EURUSD+");

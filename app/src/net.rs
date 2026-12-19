@@ -22,8 +22,8 @@ pub enum NetMsg {
     Ai(Result<Value, String>),
     /// MT5 の銘柄一覧と、MT5 側のプログラムが動いているか
     Mt5(Result<Value, String>),
-    /// MT5 の一括取り寄せの進み具合
-    Bulk(Result<Value, String>),
+    /// MT5 の一括取り寄せの進み具合。bool は「始める・止めるなどを頼んだ返事か」
+    Bulk(Result<Value, String>, bool),
 }
 
 pub enum PushErr {
@@ -265,6 +265,7 @@ impl Net {
 
     /// MT5 の一括取り寄せ。body が無ければ進み具合を聞くだけ、あれば(query 付きで)始める・止める
     pub fn mt5_bulk(&self, url: String, key: &str, body: Option<String>) {
+        let asked = body.is_some();
         let mut req = match body {
             Some(b) => ehttp::Request::post(url, b.into_bytes()),
             None => ehttp::Request::get(url),
@@ -272,12 +273,12 @@ impl Net {
         if !key.is_empty() {
             req.headers.insert("X-Sumi-Key", key);
         }
-        self.fetch(req, |res| {
+        self.fetch(req, move |res| {
             NetMsg::Bulk(match res {
                 Err(e) => Err(e),
                 Ok(r) if !r.ok => Err(fail(&r)),
                 Ok(r) => serde_json::from_slice::<Value>(&r.bytes).map_err(|e| e.to_string()),
-            })
+            }, asked)
         });
     }
 

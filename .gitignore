@@ -4,6 +4,7 @@
 
 # 動かすと作られる、その人のデータ(公開しない)
 /sumi-state.json
+/sumi-state.bak
 /sumi-mt5/
 
 # MT5 の設定のバックアップ(口座の情報が入る)
@@ -16,6 +17,7 @@
 /.firebaserc
 /web/firebase-config.json
 /functions/node_modules/
+/functions/.env*
 /.firebase/
 firebase-debug*.log
 firestore-debug.log
