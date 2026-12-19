@@ -11,3 +11,12 @@
 
 .DS_Store
 *.tmp
+
+# Firebase(自分のプロジェクトの設定・作業ファイル)
+/.firebaserc
+/web/firebase-config.json
+/functions/node_modules/
+/.firebase/
+firebase-debug*.log
+firestore-debug.log
+/.firebase-noyahoo.json

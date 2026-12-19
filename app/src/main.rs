@@ -5,6 +5,8 @@
 mod app;
 mod chart;
 mod data;
+mod cloud;
+mod merge;
 mod model;
 mod net;
 mod theme;
@@ -33,6 +35,28 @@ pub fn now_ms() -> i64 {
     {
         js_sys::Date::now() as i64
     }
+}
+
+/// 乱数(番号づくりと、同期の印に使う)
+pub fn rand_u64() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = getrandom::getrandom(&mut b);
+    u64::from_le_bytes(b)
+}
+
+/// ブラウザ版: Firebase で配っているとき、Yahoo の中継がログインを確かめられるよう、
+/// ログインの印を `__session` クッキーに置く(Firebase Hosting が関数に渡すのはこの名前だけ)
+pub fn set_session_cookie(token: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let doc = js_sys::Reflect::get(&js_sys::global(), &"document".into()).ok();
+        if let Some(doc) = doc.filter(|d| !d.is_undefined()) {
+            let v = if token.is_empty() { "__session=; path=/; max-age=0".to_string() } else { format!("__session={token}; path=/; max-age=3600; secure; samesite=strict") };
+            let _ = js_sys::Reflect::set(&doc, &"cookie".into(), &v.into());
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = token;
 }
 
 /// 設定の置き場の名前。`--profile fx` のように起動すると、設定を別に持つ窓になる

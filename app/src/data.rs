@@ -229,6 +229,11 @@ fn get_keyed(url: String, key: &str, ctx: &egui::Context, done: impl FnOnce(Resu
     }
     #[cfg(not(target_arch = "wasm32"))]
     req.headers.insert("User-Agent", "Mozilla/5.0 (sumi-chart)");
+    // ブラウザ版: 同じ場所への問い合わせにはクッキーを付ける(Firebase で配るとき、Yahoo の中継がログインを確かめる)
+    #[cfg(target_arch = "wasm32")]
+    {
+        req.credentials = ehttp::Credentials::SameOrigin;
+    }
     let ctx = ctx.clone();
     ehttp::fetch(req, move |res| {
         let out = match res {

@@ -13,7 +13,9 @@
 //! MT5 が持っている銘柄(FX・株・指数・商品など)の足をここ経由でチャートに出せる。
 //!
 //! /state は、端末どうしで設定(画面の並び・指標・リスト・描画・アラート)をそろえるための置き場。
-//! GET で読み、POST で上書きする。--key を付けた場合は X-Sumi-Key ヘッダーが一致したときだけ通す。
+//! GET で読み、POST で書く。POST の "base" に前に読んだ saved_at を入れると、その版のままのときだけ書く
+//! (ほかの端末が先に書いていたら 409。アプリは読み直してマージする)。
+//! --key を付けた場合は X-Sumi-Key ヘッダーが一致したときだけ通す。
 
 mod mt5;
 
@@ -88,10 +90,18 @@ fn state(mut req: tiny_http::Request, file: &Path, key: &Option<String>, lock: &
         if req.as_reader().take(STATE_MAX as u64 + 1).read_to_end(&mut body).is_err() || body.len() > STATE_MAX {
             return respond(req, 413, "text/plain", b"too large".to_vec());
         }
-        // JSON らしいものだけ受け取る(中身は解釈しない)
-        let looks_json = body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') && std::str::from_utf8(&body).is_ok();
-        if !looks_json {
+        let Ok(env) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return respond(req, 400, "text/plain", b"json object expected".to_vec());
+        };
+        if !env.is_object() {
+            return respond(req, 400, "text/plain", b"json object expected".to_vec());
+        }
+        // "base" があれば、前に読んだ版と今の版が同じときだけ書く(ほかの端末が先に書いていたら 409)
+        if let Some(base) = env.get("base") {
+            let now = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["saved_at"].as_i64());
+            if now != base.as_i64() {
+                return respond(req, 409, "text/plain; charset=utf-8", "ほかの端末が先に書いています".into());
+            }
         }
         let tmp = file.with_extension("tmp");
         match std::fs::write(&tmp, &body).and_then(|_| std::fs::rename(&tmp, file)) {

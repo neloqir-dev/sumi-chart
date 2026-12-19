@@ -60,8 +60,15 @@ struct Saved {
     sync_key: String,
     /// 自動同期を止めている(既定は自動で同期する)
     sync_manual_only: bool,
-    sync_rev: i64,
+    /// 前に同期したときの版の印(sumi-serve は保存時刻、Firebase は更新時刻)
+    sync_token: String,
+    /// 前に同期したときの中身(JSON)。三方向マージの土台
+    sync_base: String,
     sync_hash: u64,
+    /// 同期先: 0 = sumi-serve、1 = Firebase
+    sync_backend: u8,
+    fb: crate::cloud::FbConfig,
+    fb_session: Option<crate::cloud::Session>,
     ai_key: String,
     ai_model: String,
     templates: Vec<IndTemplate>,
@@ -73,7 +80,20 @@ struct Saved {
 }
 
 /// 端末ごとに持つ項目。同期では送らないし、受け取っても上書きしない
-const LOCAL_KEYS: [&str; 12] = ["pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_rev", "sync_hash", "ai_key", "yahoo_proxy", "show_side", "watch", "active"];
+const LOCAL_KEYS: [&str; 17] = ["pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
+
+/// 新しい番号。ほかの端末と同期しても重ならないよう、時刻と乱数から作る
+fn fresh_uid(next: &mut u64) -> u64 {
+    // 2^53 を超えないので、JSON にしてもずれない
+    let t = (crate::now_ms().max(0) as u64) * 1000 + crate::rand_u64() % 1000;
+    *next = (*next + 1).max(t);
+    *next
+}
+
+/// 同期の知らせに付ける今の時刻
+fn now_label(tz_min: i32) -> String {
+    sumi_core::timefmt::fmt_full(crate::now_ms(), tz_min)
+}
 
 fn hash_str(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -118,8 +138,12 @@ impl Default for Saved {
             sync_url: String::new(),
             sync_key: String::new(),
             sync_manual_only: false,
-            sync_rev: 0,
+            sync_token: String::new(),
+            sync_base: String::new(),
             sync_hash: 0,
+            sync_backend: 0,
+            fb: Default::default(),
+            fb_session: None,
             ai_key: String::new(),
             ai_model: net::AI_MODELS[0].0.to_string(),
             templates: Vec::new(),
@@ -190,7 +214,12 @@ pub struct App {
     sync_pulled: bool,
     sync_next: f64,
     sync_poll: f64,
-    sync_pending: u64,
+    /// 送っている最中の中身(送れたら、次のマージの土台になる)
+    sync_pending: Option<Value>,
+    fb_email: String,
+    fb_password: String,
+    auth_busy: bool,
+    auth_status: String,
     show_ai: bool,
     ai_input: String,
     /// APIに送る会話そのもの
@@ -329,7 +358,11 @@ impl App {
             sync_pulled: false,
             sync_next: 0.0,
             sync_poll: 0.0,
-            sync_pending: 0,
+            sync_pending: None,
+            fb_email: String::new(),
+            fb_password: String::new(),
+            auth_busy: false,
+            auth_status: String::new(),
             show_ai: false,
             ai_input: String::new(),
             ai_msgs: Vec::new(),
@@ -394,6 +427,12 @@ impl App {
             theme_applied: None,
         };
         app.set_layout(app.s.layout);
+        // ブラウザ版: Firebase で配っていれば、その設定を読む。ログイン中なら Yahoo の中継用の印を置き直す
+        #[cfg(target_arch = "wasm32")]
+        app.net.fb_config();
+        if let Some(sess) = &app.s.fb_session {
+            crate::set_session_cookie(&sess.id_token);
+        }
         app
     }
 
@@ -662,8 +701,7 @@ impl App {
     }
 
     fn uid(&mut self) -> u64 {
-        self.s.next_uid += 1;
-        self.s.next_uid
+        fresh_uid(&mut self.s.next_uid)
     }
 
     fn set_symbol(&mut self, input: &str) {
@@ -710,8 +748,7 @@ impl App {
                 cfg.tf = LADDER.iter().copied().find(|t| t.ms() > cfg.tf.ms()).unwrap_or(cfg.tf);
             }
             for i in &mut cfg.inds {
-                self.s.next_uid += 1;
-                i.uid = self.s.next_uid;
+                i.uid = fresh_uid(&mut self.s.next_uid);
             }
             self.panes.push(Pane::new(cfg));
         }
@@ -778,19 +815,122 @@ impl App {
         }
     }
 
-    fn sync_pull(&mut self, manual: bool) {
-        self.sync_busy = true;
-        self.sync_manual = manual;
-        self.net.pull(&self.s.sync_url, &self.s.sync_key);
+    /// 今の同期先。Firebase でログインしていなければ None
+    fn sync_target(&self) -> Option<net::Target> {
+        match self.s.sync_backend {
+            1 => match (&self.s.fb_session, self.s.fb.ready()) {
+                (Some(sess), true) => Some(net::Target::Fire { cfg: self.s.fb.clone(), session: sess.clone() }),
+                _ => None,
+            },
+            _ => Some(net::Target::Serve { url: self.s.sync_url.clone(), key: self.s.sync_key.clone() }),
+        }
     }
 
-    fn sync_push(&mut self) {
-        let doc = self.shared_doc();
-        self.sync_pending = hash_str(&doc.to_string());
+    /// 同期先やアカウントが変わった: 前の同期の記録を捨てて、相手の中身から始める
+    fn sync_reset(&mut self) {
+        self.s.sync_token.clear();
+        self.s.sync_base.clear();
+        self.s.sync_hash = 0;
+        self.sync_pulled = false;
+        self.sync_busy = false;
+        self.sync_pending = None;
+        self.sync_next = 0.0;
+    }
+
+    fn sync_pull(&mut self, manual: bool) {
+        let Some(target) = self.sync_target() else { return };
         self.sync_busy = true;
-        // 端末の時計がずれていても、必ず前の版より新しい番号にする
-        let at = crate::now_ms().max(self.s.sync_rev + 1);
-        self.net.push(&self.s.sync_url, &self.s.sync_key, at, doc);
+        self.sync_manual = manual;
+        self.net.pull(&target);
+    }
+
+    /// force なら、相手の中身にかかわらずこの端末の中身で上書きする
+    fn sync_push(&mut self, force: bool) {
+        let Some(target) = self.sync_target() else { return };
+        let doc = self.shared_doc();
+        self.push_doc(&target, doc, force);
+    }
+
+    fn push_doc(&mut self, target: &net::Target, doc: Value, force: bool) {
+        self.sync_busy = true;
+        self.sync_pending = Some(doc.clone());
+        let expect = Some(self.s.sync_token.as_str()).filter(|t| !t.is_empty());
+        self.net.push(target, expect, force, doc);
+    }
+
+    /// 相手の中身(token の版)とそろった
+    fn set_synced(&mut self, token: String, remote: &Value) {
+        self.s.sync_token = token;
+        self.s.sync_base = remote.to_string();
+        let doc = self.shared_doc();
+        self.s.sync_hash = hash_str(&doc.to_string());
+    }
+
+    /// 受け取った中身を、この端末の変更とマージする
+    fn on_pulled(&mut self, token: String, remote: Value, manual: bool) {
+        let when = t("受け取りました", "Pulled");
+        if manual || self.s.sync_base.is_empty() {
+            // 手動で受け取る、またはこの端末で初めて同期する: 相手の中身にそろえる
+            if self.apply_shared(remote.clone()) {
+                self.set_synced(token, &remote);
+                self.sync_status = format!("{when} {}", now_label(self.s.tz_min));
+            } else {
+                self.sync_status = t("同期先のデータを読めませんでした", "Could not read the synced data").into();
+            }
+            return;
+        }
+        if token == self.s.sync_token {
+            // 相手は前と同じ。この端末が変えていれば送る
+            if hash_str(&self.shared_doc().to_string()) != self.s.sync_hash {
+                self.sync_push(false);
+            } else if manual {
+                self.sync_status = t("すでに最新です", "Already up to date").into();
+            }
+            return;
+        }
+        let base: Value = serde_json::from_str(&self.s.sync_base).unwrap_or(Value::Null);
+        let local = self.shared_doc();
+        let merged = crate::merge::merge3(&base, &local, &remote);
+        if merged != local && !self.apply_shared(merged.clone()) {
+            self.sync_status = t("同期先のデータを読めませんでした", "Could not read the synced data").into();
+            return;
+        }
+        if merged == remote {
+            self.set_synced(token, &remote);
+            self.sync_status = format!("{when} {}", now_label(self.s.tz_min));
+        } else {
+            // 両方に変更があった: まとめたものを、今読んだ版の上に書く
+            self.s.sync_token = token;
+            self.s.sync_base = remote.to_string();
+            self.s.sync_hash = hash_str(&remote.to_string());
+            if let Some(target) = self.sync_target() {
+                self.push_doc(&target, merged, false);
+            }
+            self.sync_status = format!("{} {}", t("ほかの端末の変更とまとめました", "Merged with other devices"), now_label(self.s.tz_min));
+        }
+    }
+
+    fn on_auth(&mut self, res: Result<crate::cloud::Session, String>) {
+        self.auth_busy = false;
+        match res {
+            Ok(sess) => {
+                let changed = self.s.fb_session.as_ref().map(|o| o.uid.as_str()) != Some(sess.uid.as_str());
+                crate::set_session_cookie(&sess.id_token);
+                self.s.fb_session = Some(sess);
+                self.auth_status.clear();
+                if changed {
+                    self.sync_reset();
+                }
+            }
+            Err(e) => {
+                // ログインし直してもらう
+                if self.s.fb_session.is_some() && (e.contains("ログイン") || e.contains("TOKEN") || e.contains("REFRESH")) {
+                    self.s.fb_session = None;
+                    crate::set_session_cookie("");
+                }
+                self.auth_status = e;
+            }
+        }
     }
 
     fn net_tick(&mut self, now: f64) {
@@ -800,30 +940,27 @@ impl App {
                     self.sync_busy = false;
                     let manual = std::mem::take(&mut self.sync_manual);
                     match res {
-                        Ok(Some(env)) => {
+                        Ok(Some((token, data))) => {
                             self.sync_pulled = true;
-                            let at = env["saved_at"].as_i64().unwrap_or(0);
-                            if manual || at > self.s.sync_rev {
-                                if self.apply_shared(env["data"].clone()) {
-                                    self.s.sync_rev = at;
-                                    let doc = self.shared_doc();
-                                    self.s.sync_hash = hash_str(&doc.to_string());
-                                    self.sync_status = format!("{} {}", t("受け取りました", "Pulled"), sumi_core::timefmt::fmt_full(at, self.s.tz_min));
-                                } else {
-                                    self.sync_status = t("サーバーのデータを読めませんでした", "Could not read the server data").into();
-                                }
-                            } else if manual {
-                                self.sync_status = t("すでに最新です", "Already up to date").into();
-                            }
+                            self.on_pulled(token, data, manual);
                         }
                         Ok(None) => {
+                            // 同期先にまだ何もない: この端末の中身を最初の版として置く
                             self.sync_pulled = true;
-                            self.s.sync_hash = 0;
+                            self.s.sync_token.clear();
+                            self.s.sync_base.clear();
                             if manual {
-                                self.sync_status = t("サーバーにはまだ何も保存されていません", "Nothing saved on the server yet").into();
+                                self.sync_status = t("同期先にはまだ何も保存されていません", "Nothing saved yet").into();
+                            } else {
+                                self.sync_push(false);
                             }
                         }
                         Err(e) => {
+                            if e.contains("ログインが切れ") {
+                                if let Some(sess) = self.s.fb_session.as_mut() {
+                                    sess.exp_ms = 0; // 次の見回りでトークンを取り直す
+                                }
+                            }
                             self.sync_status = format!("{}: {e}", t("受け取れません", "Pull failed"));
                             self.sync_next = now + 20.0;
                         }
@@ -831,16 +968,41 @@ impl App {
                 }
                 NetMsg::Pushed(res) => {
                     self.sync_busy = false;
+                    let sent = self.sync_pending.take();
                     match res {
-                        Ok(at) => {
-                            self.s.sync_rev = at;
-                            self.s.sync_hash = self.sync_pending;
+                        Ok(token) => {
+                            self.s.sync_token = token;
+                            if let Some(doc) = sent {
+                                let text = doc.to_string();
+                                self.s.sync_hash = hash_str(&text);
+                                self.s.sync_base = text;
+                            }
                             self.sync_pulled = true;
-                            self.sync_status = format!("{} {}", t("送りました", "Pushed"), sumi_core::timefmt::fmt_full(at, self.s.tz_min));
+                            self.sync_status = format!("{} {}", t("送りました", "Pushed"), now_label(self.s.tz_min));
                         }
-                        Err(e) => {
+                        Err(net::PushErr::Conflict) => {
+                            // ほかの端末が先に書いていた。読み直してマージする
+                            self.sync_pull(false);
+                        }
+                        Err(net::PushErr::Other(e)) => {
+                            if e.contains("ログインが切れ") {
+                                if let Some(sess) = self.s.fb_session.as_mut() {
+                                    sess.exp_ms = 0;
+                                }
+                            }
                             self.sync_status = format!("{}: {e}", t("送れません", "Push failed"));
                             self.sync_next = now + 20.0;
+                        }
+                    }
+                }
+                NetMsg::Auth(res) => self.on_auth(res),
+                NetMsg::FbConfig(cfg) => {
+                    // Firebase で配っているブラウザ版: 設定がまだ無ければ、置かれていた設定で Firebase に同期する
+                    if let Some(cfg) = cfg {
+                        if !self.s.fb.ready() {
+                            self.s.fb = cfg;
+                            self.s.sync_backend = 1;
+                            self.sync_reset();
                         }
                     }
                 }
@@ -886,8 +1048,17 @@ impl App {
                 }
             }
         }
+        // Firebase: トークンが切れる5分前に取り直す
+        if self.s.sync_backend == 1 && !self.auth_busy {
+            if let Some(sess) = &self.s.fb_session {
+                if sess.exp_ms - crate::now_ms() < 5 * 60_000 && self.s.fb.ready() {
+                    self.auth_busy = true;
+                    self.net.refresh(&self.s.fb, sess);
+                }
+            }
+        }
         // 自動同期: 変えたら送り、ほかの端末の変更は20秒ごとに見に行く
-        if self.s.sync_manual_only || self.sync_busy || now < self.sync_next {
+        if self.s.sync_manual_only || self.sync_busy || self.auth_busy || now < self.sync_next || self.sync_target().is_none() {
             return;
         }
         self.sync_next = now + 4.0;
@@ -897,7 +1068,7 @@ impl App {
         }
         let doc = self.shared_doc();
         if hash_str(&doc.to_string()) != self.s.sync_hash {
-            self.sync_push();
+            self.sync_push(false);
         } else if now >= self.sync_poll {
             self.sync_poll = now + 20.0;
             self.sync_pull(false);
@@ -1325,8 +1496,7 @@ impl App {
                             if i != act {
                                 let mut inds = src.clone();
                                 for ind in &mut inds {
-                                    self.s.next_uid += 1;
-                                    ind.uid = self.s.next_uid;
+                                    ind.uid = fresh_uid(&mut self.s.next_uid);
                                 }
                                 self.panes[i].cfg.inds = inds;
                             }
@@ -2227,8 +2397,7 @@ impl App {
                 if let Some(k) = apply {
                     let mut inds = self.s.templates[k].inds.clone();
                     for i in &mut inds {
-                        self.s.next_uid += 1;
-                        i.uid = self.s.next_uid;
+                        i.uid = fresh_uid(&mut self.s.next_uid);
                     }
                     let a = self.s.active.min(self.panes.len() - 1);
                     self.panes[a].cfg.inds = inds;
@@ -2398,8 +2567,7 @@ impl App {
                     for k in 0..self.panes.len() {
                         if k != pi {
                             let mut c = src.clone();
-                            self.s.next_uid += 1;
-                            c.uid = self.s.next_uid;
+                            c.uid = fresh_uid(&mut self.s.next_uid);
                             self.panes[k].cfg.inds.push(c);
                         }
                     }
@@ -2598,13 +2766,78 @@ impl App {
                     note(ui, t("暗号資産: Binance 公開データ(リアルタイム) / 株・FX・指数: Yahoo Finance(15秒ごと、取引所により遅延あり)", "Crypto: Binance public data (realtime) · Stocks/FX: Yahoo Finance (15s polling, may be delayed)"));
                 }
                 1 => {
+                    let mut backend = self.s.sync_backend;
+                    ui.horizontal(|ui| {
+                        ui.label(t("同期先", "Sync to"));
+                        ui.selectable_value(&mut backend, 1, t("Firebase(どこからでも)", "Firebase (anywhere)"));
+                        ui.selectable_value(&mut backend, 0, t("自分の sumi-serve", "My sumi-serve"));
+                    });
+                    if backend != self.s.sync_backend {
+                        self.s.sync_backend = backend;
+                        self.sync_reset();
+                        self.sync_status.clear();
+                    }
+                    ui.add_space(4.0);
                     egui::Grid::new("syncgrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                        ui.label(t("サーバー", "Server"));
-                        ui.add(egui::TextEdit::singleline(&mut self.s.sync_url).desired_width(260.0).hint_text(if cfg!(target_arch = "wasm32") { t("空欄 = いま開いているサーバー", "empty = this server") } else { "http://127.0.0.1:4174" }));
-                        ui.end_row();
-                        ui.label(t("合言葉", "Key"));
-                        ui.add(egui::TextEdit::singleline(&mut self.s.sync_key).password(true).desired_width(260.0).hint_text(t("サーバーを --key 付きで動かした場合だけ", "only if the server runs with --key")));
-                        ui.end_row();
+                        if self.s.sync_backend == 1 {
+                            let before = self.s.fb.clone();
+                            ui.label(t("プロジェクト ID", "Project ID"));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.project).desired_width(260.0).hint_text("my-sumi-chart"));
+                            ui.end_row();
+                            ui.label(t("ウェブ API キー", "Web API key"));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.api_key).password(true).desired_width(260.0).hint_text(t("Firebase のプロジェクトの設定にある値", "From Firebase project settings")));
+                            ui.end_row();
+                            if before != self.s.fb {
+                                self.s.fb_session = None;
+                                self.sync_reset();
+                            }
+                            ui.label(t("アカウント", "Account"));
+                            match self.s.fb_session.clone() {
+                                Some(sess) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&sess.email).strong());
+                                        if ui.button(t("ログアウト", "Sign out")).clicked() {
+                                            self.s.fb_session = None;
+                                            crate::set_session_cookie("");
+                                            self.sync_reset();
+                                            self.sync_status.clear();
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                                None => {
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.fb_email).desired_width(260.0).hint_text(t("メールアドレス", "Email")));
+                                        ui.add(egui::TextEdit::singleline(&mut self.fb_password).password(true).desired_width(260.0).hint_text(t("パスワード(6文字以上)", "Password (6+ chars)")));
+                                        ui.horizontal(|ui| {
+                                            let ok = !self.auth_busy && self.s.fb.ready() && self.fb_email.contains('@') && self.fb_password.len() >= 6;
+                                            let mut go = None;
+                                            if ui.add_enabled(ok, egui::Button::new(t("ログイン", "Sign in"))).clicked() {
+                                                go = Some(false);
+                                            }
+                                            if ui.add_enabled(ok, egui::Button::new(t("新しく登録", "Create account"))).clicked() {
+                                                go = Some(true);
+                                            }
+                                            if let Some(signup) = go {
+                                                self.auth_busy = true;
+                                                self.auth_status.clear();
+                                                self.net.sign_in(&self.s.fb, &self.fb_email, &self.fb_password, signup);
+                                                // パスワードは覚えない(ログインの印だけを端末に残す)
+                                                self.fb_password.clear();
+                                            }
+                                        });
+                                    });
+                                    ui.end_row();
+                                }
+                            }
+                        } else {
+                            ui.label(t("サーバー", "Server"));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.sync_url).desired_width(260.0).hint_text(if cfg!(target_arch = "wasm32") { t("空欄 = いま開いているサーバー", "empty = this server") } else { "http://127.0.0.1:4174" }));
+                            ui.end_row();
+                            ui.label(t("合言葉", "Key"));
+                            ui.add(egui::TextEdit::singleline(&mut self.s.sync_key).password(true).desired_width(260.0).hint_text(t("サーバーを --key 付きで動かした場合だけ", "only if the server runs with --key")));
+                            ui.end_row();
+                        }
                         ui.label(t("自動", "Automatic"));
                         let mut auto = !self.s.sync_manual_only;
                         if ui.checkbox(&mut auto, t("変えたら送り、ほかの端末の変更を受け取る", "Push my changes and pull others'")).changed() {
@@ -2615,22 +2848,28 @@ impl App {
                         ui.end_row();
                         ui.label(t("手動", "Manual"));
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(!self.sync_busy, egui::Button::new(t("この端末 → サーバー", "This device → server"))).clicked() {
+                            let ok = !self.sync_busy && self.sync_target().is_some();
+                            if ui.add_enabled(ok, egui::Button::new(t("この端末で上書き", "Overwrite with this device"))).clicked() {
                                 do_push = true;
                             }
-                            if ui.add_enabled(!self.sync_busy, egui::Button::new(t("サーバー → この端末", "Server → this device"))).clicked() {
+                            if ui.add_enabled(ok, egui::Button::new(t("同期先から取り直す", "Reload from sync"))).clicked() {
                                 do_pull = true;
                             }
                         });
                         ui.end_row();
                     });
-                    if !self.sync_status.is_empty() {
-                        ui.label(egui::RichText::new(&self.sync_status).size(12.0));
+                    for msg in [&self.auth_status, &self.sync_status] {
+                        if !msg.is_empty() {
+                            ui.label(egui::RichText::new(msg.as_str()).size(12.0));
+                        }
                     }
                     ui.add_space(6.0);
                     note(ui, t("同期されるもの: 画面の並び・銘柄・時間足・指標と色・銘柄リスト・描画・アラート・自作スクリプト・配色。", "Synced: layout, symbols, timeframes, indicators and colors, watchlists, drawings, alerts, scripts, theme."));
                     note(ui, t("同期されないもの: この欄の内容と AI の APIキー(端末ごとに持ちます)。", "Not synced: this tab and the AI API key (kept per device)."));
-                    note(ui, t("置き場は自分で動かす sumi-serve です。外の会社のサーバーには送りません。2台で同時に変えた場合は、あとから送った方が残ります。", "Data lives on the sumi-serve you run yourself; nothing goes to a third party. If two devices change at once, the later push wins."));
+                    note(ui, t("2台で同時に変えても、線・指標・リストの銘柄などは項目ごとにまとめるので、両方の変更が残ります。同じ所を違う値にした場合は、あとから送った端末の値になります。", "Changes from several devices are merged item by item (drawings, indicators, symbols), so both survive. If both change the same setting, the later push wins."));
+                    if self.s.sync_backend == 1 {
+                        note(ui, t("Firebase は自分のプロジェクトです。データは自分のアカウントだけが読み書きできます(Firestore のルール)。", "Firebase is your own project; only your account can read or write your data (Firestore rules)."));
+                    }
                 }
                 3 => {
                     // MT5 の窓を開いていなくても、今の設定を sumi-serve に聞く
@@ -2679,7 +2918,7 @@ impl App {
         });
         self.show_settings = open;
         if do_push {
-            self.sync_push();
+            self.sync_push(true);
         }
         if do_pull {
             self.sync_pull(true);

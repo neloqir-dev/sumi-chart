@@ -28,7 +28,7 @@ MetaTrader 5(MT5)とつなぐと、MT5 で見られる銘柄の足を、過去�
 - **ストラテジー検証・スクリーナー・アラート**:アラートは画面の通知のほか、指定した URL(Discord などの Webhook)にも送れる
 - **ウォッチリスト**:何千銘柄のリストでも、見えている行だけ描くので重くならない。名前で探してリストを切り替えられる
 - **AI に聞く**:今見ているチャートの足と指標を渡して、Claude に質問できる(自分の Anthropic API キーが必要)
-- **端末どうしの同期**:画面の並び・指標・リスト・描画・アラートを、同じ sumi-serve を使う端末でそろえる
+- **端末どうしの同期**:画面の並び・指標・リスト・描画・アラートを、PC・スマホ・タブレットでそろえる。置き場は自分の Firebase か、自分で動かす sumi-serve。2台で同時に変えても、線やリストの銘柄などは項目ごとにまとめるので、両方の変更が残る
 
 ### 取れるデータ
 
@@ -80,6 +80,33 @@ cargo run --release -p sumi-serve -- --lan --key あいことば
 
 アプリやブラウザの「設定 → 同期」に、同じ合言葉を入れます。
 
+## どこからでも使う(Firebase)
+
+自分の Firebase プロジェクトにブラウザ版を置くと、外出先のスマホからも `https://<プロジェクト ID>.web.app` で開けて、設定や描画が同期されます(Mac を閉じていても使えます)。
+
+1. [Firebase コンソール](https://console.firebase.google.com/)でプロジェクトを作る
+2. 「Authentication」で「メール/パスワード」を有効にする
+3. 「Firestore Database」を作る(場所は `asia-northeast1` など近いところ)
+4. 株・FX(Yahoo)の値段もブラウザ版で見たいときは、プロジェクトを Blaze プランにする(中継の関数に必要。個人で使う量なら無料枠に収まります)
+5. Firebase CLI でログインして、置く
+
+```bash
+firebase login
+```
+
+```bash
+./scripts/firebase-deploy.sh <プロジェクト ID>
+```
+
+Yahoo の中継を置かない(Spark プランのまま)ときは `--no-yahoo` を付けます。暗号資産(Binance)の値段は中継なしで見られます。
+
+6. 各端末で `https://<プロジェクト ID>.web.app` を開き、「設定 → 同期」で登録・ログインする。スマホはブラウザの「ホーム画面に追加」で、アプリのように開けます
+7. アプリ版(Mac・Windows・Linux)は「設定 → 同期」で「Firebase」を選び、プロジェクト ID とウェブ API キー(Firebase の「プロジェクトの設定」にある値)を入れてログインします
+
+- データは `users/<自分の uid>/sumi/` に置かれ、Firestore のルール(`firestore.rules`)で本人しか読み書きできません
+- Yahoo の中継(`functions/`)は、ログインした本人しか使えません。だれでも使える中継にはしていません
+- MT5 の銘柄は、MT5 を動かしている PC の sumi-serve からしか見られません
+
 ## MetaTrader 5 とつなぐ
 
 1. MT5 を入れて、業者の口座(デモ口座でも可)でログインしておきます
@@ -109,7 +136,9 @@ SumiBridge は**売買もネットへの接続もしません**。MT5 のフォ�
 - **AI**:API キーは、その端末の中にだけ保存します(同期しません)。質問するとき、チャートの足と指標の値を Anthropic の API に送ります
 - **アラートの Webhook**:設定した URL に、銘柄・値段・条件を送ります
 
-外へ通信する先は、上の Binance・Yahoo・Anthropic と、自分で設定した Webhook の URL だけです。
+- **Firebase**:同期を Firebase にした場合、同期する中身を自分の Firebase プロジェクトに送ります。パスワードは端末に残さず、ログインの印(トークン)だけを残します
+
+外へ通信する先は、上の Binance・Yahoo・Anthropic、自分の Firebase プロジェクト、自分で設定した Webhook の URL だけです。
 
 ## フォルダ
 
@@ -120,6 +149,8 @@ SumiBridge は**売買もネットへの接続もしません**。MT5 のフォ�
 | `server/` | sumi-serve(ブラウザ版の配信・値段の中継・同期・MT5 との橋渡し) |
 | `mt5/SumiBridge.mq5` | MT5 で動かす橋渡しの EA |
 | `web/` | ブラウザ版のページ(`./build-web.sh` で `web/pkg/` ができる) |
+| `firebase.json`・`firestore.rules`・`functions/` | Firebase に置くときの設定・データの権限・Yahoo の中継 |
+| `scripts/firebase-deploy.sh` | 自分の Firebase プロジェクトに置く |
 
 テストは `cargo test --release` です。
 
@@ -131,7 +162,7 @@ MIT License(`LICENSE`)。
 
 - MetaTrader・MetaTrader 5・MT5・MQL5 は MetaQuotes Ltd の登録商標です
 - TradingView は TradingView, Inc. の登録商標です
-- Yahoo は Yahoo Inc.、Binance は Binance Holdings Ltd.、Claude は Anthropic PBC の商標です
+- Yahoo は Yahoo Inc.、Binance は Binance Holdings Ltd.、Claude は Anthropic PBC、Firebase は Google LLC の商標です
 - 「日経平均」「日経225」は株式会社日本経済新聞社の商標です。指数の値は Yahoo Finance から、使う人がそれぞれの端末で取得します(このリポジトリには入っていません)
 
 Sumi Chart はこれらの会社と関係がなく、承認や推奨を受けたものではありません。

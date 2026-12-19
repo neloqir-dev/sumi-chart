@@ -3,16 +3,38 @@
 
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use crate::cloud::{self, FbConfig, Pre, Session};
 
 pub enum NetMsg {
-    /// 同期データを受け取った。Ok(None) はサーバーにまだ何もない
-    Pulled(Result<Option<Value>, String>),
-    Pushed(Result<i64, String>),
+    /// 同期データを受け取った: (版の印, 中身)。Ok(None) は置き場にまだ何もない
+    Pulled(Result<Option<(String, Value)>, String>),
+    /// 送れた(新しい版の印)・ほかの端末が先に書いていた・失敗
+    Pushed(Result<String, PushErr>),
+    /// Firebase にログインした・トークンを取り直した
+    Auth(Result<Session, String>),
+    /// ブラウザ版: 配っている場所に置かれた Firebase の設定(firebase-config.json)
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    FbConfig(Option<FbConfig>),
     Ai(Result<Value, String>),
     /// MT5 の銘柄一覧と、MT5 側のプログラムが動いているか
     Mt5(Result<Value, String>),
     /// MT5 の一括取り寄せの進み具合
     Bulk(Result<Value, String>),
+}
+
+pub enum PushErr {
+    /// 前に読んだあとで、ほかの端末が書いていた(読み直してマージする)
+    Conflict,
+    Other(String),
+}
+
+/// 同期の置き場
+#[derive(Clone)]
+pub enum Target {
+    /// 自分で動かす sumi-serve
+    Serve { url: String, key: String },
+    /// Firebase(Firestore)
+    Fire { cfg: FbConfig, session: Session },
 }
 
 pub struct Net {
@@ -38,6 +60,15 @@ fn state_url(base: &str) -> String {
     }
 }
 
+/// Firestore の誤り(権限・ログイン切れを読める文に)
+fn fire_fail(res: &ehttp::Response) -> String {
+    match res.status {
+        401 => crate::t("ログインが切れました", "Signed out").into(),
+        403 => crate::t("権限がありません(Firestore のルールを確かめてください)", "Permission denied (check Firestore rules)").into(),
+        _ => fail(res),
+    }
+}
+
 fn fail(res: &ehttp::Response) -> String {
     let body = res.text().unwrap_or("").chars().take(200).collect::<String>();
     format!("HTTP {} {}", res.status, body)
@@ -57,34 +88,149 @@ impl Net {
         });
     }
 
-    pub fn pull(&self, base: &str, key: &str) {
-        let mut req = ehttp::Request::get(state_url(base));
-        if !key.is_empty() {
-            req.headers.insert("X-Sumi-Key", key);
+    /// 同期データを読む
+    pub fn pull(&self, target: &Target) {
+        match target.clone() {
+            Target::Serve { url, key } => {
+                let mut req = ehttp::Request::get(state_url(&url));
+                if !key.is_empty() {
+                    req.headers.insert("X-Sumi-Key", key);
+                }
+                self.fetch(req, |res| {
+                    NetMsg::Pulled(match res {
+                        Err(e) => Err(e),
+                        Ok(r) if r.status == 404 => Ok(None),
+                        Ok(r) if !r.ok => Err(fail(&r)),
+                        Ok(r) => serde_json::from_slice::<Value>(&r.bytes)
+                            .map_err(|e| e.to_string())
+                            .map(|env| Some((env["saved_at"].as_i64().unwrap_or(0).to_string(), env["data"].clone()))),
+                    })
+                });
+            }
+            Target::Fire { cfg, session } => {
+                // まず head だけ見て、分けた数がわかったら head と各片を同じ時点でまとめて読む
+                let mut req = ehttp::Request::get(cfg.doc_url(&session.uid, "head"));
+                req.headers.insert("Authorization", format!("Bearer {}", session.id_token));
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                ehttp::fetch(req, move |res| {
+                    let n = match res {
+                        Err(e) => Err(e),
+                        Ok(r) if r.status == 404 => Ok(None),
+                        Ok(r) if !r.ok => Err(fire_fail(&r)),
+                        Ok(r) => serde_json::from_slice::<Value>(&r.bytes).ok().and_then(|h| cloud::head_info(&h)).map(|(n, _)| Some(n)).ok_or_else(|| "head が読めません".to_string()),
+                    };
+                    match n {
+                        Ok(Some(n)) => {
+                            let body = cloud::batch_body(&cfg, &session.uid, n).to_string().into_bytes();
+                            let mut req = ehttp::Request::post(cfg.batch_get_url(), body);
+                            req.headers.insert("Content-Type", "application/json");
+                            req.headers.insert("Authorization", format!("Bearer {}", session.id_token));
+                            let ctx2 = ctx.clone();
+                            ehttp::fetch(req, move |res| {
+                                let out = match res {
+                                    Err(e) => Err(e),
+                                    Ok(r) if !r.ok => Err(fire_fail(&r)),
+                                    Ok(r) => serde_json::from_slice::<Value>(&r.bytes).map_err(|e| e.to_string()).and_then(|rows| cloud::assemble(&cfg, &session.uid, &rows)),
+                                };
+                                let _ = tx.send(NetMsg::Pulled(out));
+                                ctx2.request_repaint();
+                            });
+                        }
+                        other => {
+                            let _ = tx.send(NetMsg::Pulled(other.map(|_| None)));
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
         }
+    }
+
+    /// 同期データを書く。expect は前に読んだ版の印(None は「まだ何も無いはず」)。force なら前提なしで上書き
+    pub fn push(&self, target: &Target, expect: Option<&str>, force: bool, data: Value) {
+        match target {
+            Target::Serve { url, key } => {
+                let saved_at = crate::now_ms().max(expect.and_then(|e| e.parse::<i64>().ok()).unwrap_or(0) + 1);
+                let mut env = json!({ "saved_at": saved_at, "data": data });
+                if !force {
+                    env["base"] = expect.and_then(|e| e.parse::<i64>().ok()).map(Value::from).unwrap_or(Value::Null);
+                }
+                let mut req = ehttp::Request::post(state_url(url), env.to_string().into_bytes());
+                req.headers.insert("Content-Type", "application/json");
+                if !key.is_empty() {
+                    req.headers.insert("X-Sumi-Key", key);
+                }
+                self.fetch(req, move |res| {
+                    NetMsg::Pushed(match res {
+                        Err(e) => Err(PushErr::Other(e)),
+                        Ok(r) if r.status == 409 => Err(PushErr::Conflict),
+                        Ok(r) if !r.ok => Err(PushErr::Other(fail(&r))),
+                        Ok(_) => Ok(saved_at.to_string()),
+                    })
+                });
+            }
+            Target::Fire { cfg, session } => {
+                let pre = if force { Pre::Any } else { expect.map(Pre::At).unwrap_or(Pre::Missing) };
+                let w = format!("{:016x}", crate::rand_u64());
+                let body = cloud::commit_body(cfg, &session.uid, &data, pre, &w, crate::now_ms()).to_string().into_bytes();
+                let mut req = ehttp::Request::post(cfg.commit_url(), body);
+                req.headers.insert("Content-Type", "application/json");
+                req.headers.insert("Authorization", format!("Bearer {}", session.id_token));
+                self.fetch(req, |res| {
+                    NetMsg::Pushed(match res {
+                        Err(e) => Err(PushErr::Other(e)),
+                        // 前提が崩れた(ほかの端末が先に書いた・もうある)
+                        Ok(r) if r.status == 409 || (r.status == 400 && r.text().unwrap_or("").contains("FAILED_PRECONDITION")) => Err(PushErr::Conflict),
+                        Ok(r) if !r.ok => Err(PushErr::Other(fire_fail(&r))),
+                        Ok(r) => serde_json::from_slice::<Value>(&r.bytes).ok().and_then(|v| cloud::commit_time(&v)).ok_or_else(|| PushErr::Other("応答が読めません".into())),
+                    })
+                });
+            }
+        }
+    }
+
+    /// Firebase にログインする(signup なら新しく登録する)
+    pub fn sign_in(&self, cfg: &FbConfig, email: &str, password: &str, signup: bool) {
+        let body = json!({ "email": email.trim(), "password": password, "returnSecureToken": true }).to_string().into_bytes();
+        let mut req = ehttp::Request::post(cfg.auth_url(if signup { "signUp" } else { "signInWithPassword" }), body);
+        req.headers.insert("Content-Type", "application/json");
         self.fetch(req, |res| {
-            NetMsg::Pulled(match res {
+            NetMsg::Auth(match res {
                 Err(e) => Err(e),
-                Ok(r) if r.status == 404 => Ok(None),
-                Ok(r) if !r.ok => Err(fail(&r)),
-                Ok(r) => serde_json::from_slice::<Value>(&r.bytes).map(Some).map_err(|e| e.to_string()),
+                Ok(r) => {
+                    let v: Value = serde_json::from_slice(&r.bytes).unwrap_or(Value::Null);
+                    if r.ok { cloud::session_from_auth(&v, crate::now_ms()).ok_or_else(|| "応答が読めません".into()) } else { Err(cloud::auth_error(&v, r.status)) }
+                }
             })
         });
     }
 
-    pub fn push(&self, base: &str, key: &str, saved_at: i64, data: Value) {
-        let body = json!({ "saved_at": saved_at, "data": data }).to_string().into_bytes();
-        let mut req = ehttp::Request::post(state_url(base), body);
-        req.headers.insert("Content-Type", "application/json");
-        if !key.is_empty() {
-            req.headers.insert("X-Sumi-Key", key);
-        }
+    /// 1時間で切れるトークンを取り直す
+    pub fn refresh(&self, cfg: &FbConfig, session: &Session) {
+        let body = format!("grant_type=refresh_token&refresh_token={}", session.refresh_token).into_bytes();
+        let mut req = ehttp::Request::post(cfg.token_url(), body);
+        req.headers.insert("Content-Type", "application/x-www-form-urlencoded");
+        let old = session.clone();
         self.fetch(req, move |res| {
-            NetMsg::Pushed(match res {
+            NetMsg::Auth(match res {
                 Err(e) => Err(e),
-                Ok(r) if !r.ok => Err(fail(&r)),
-                Ok(_) => Ok(saved_at),
+                Ok(r) => {
+                    let v: Value = serde_json::from_slice(&r.bytes).unwrap_or(Value::Null);
+                    if r.ok { cloud::session_from_refresh(&old, &v, crate::now_ms()).ok_or_else(|| "応答が読めません".into()) } else { Err(cloud::auth_error(&v, r.status)) }
+                }
             })
+        });
+    }
+
+    /// ブラウザ版: 配っている場所の firebase-config.json を読む(無ければ None)
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn fb_config(&self) {
+        self.fetch(ehttp::Request::get("firebase-config.json"), |res| {
+            NetMsg::FbConfig(res.ok().filter(|r| r.ok).and_then(|r| serde_json::from_slice::<Value>(&r.bytes).ok()).and_then(|v| {
+                let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+                let c = FbConfig { api_key: s("apiKey"), project: s("projectId"), emulator: s("emulator") };
+                c.ready().then_some(c)
+            }))
         });
     }
 

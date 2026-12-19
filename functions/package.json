@@ -1,0 +1,11 @@
+{
+  "name": "sumi-chart-functions",
+  "private": true,
+  "description": "Sumi Chart: ログインした本人のためだけの Yahoo Finance 中継",
+  "main": "index.js",
+  "engines": { "node": "22" },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.0.0"
+  }
+}
