@@ -68,9 +68,11 @@ pub static ALL: &[IndicatorDef] = &[
     d("ichimoku", "Ichimoku Cloud", "一目均衡表", true, &[p("転換線", 9.0, 1.0, 500.0, 1.0), p("基準線", 26.0, 1.0, 500.0, 1.0), p("先行スパンB", 52.0, 1.0, 500.0, 1.0)]),
     d("psar", "Parabolic SAR", "パラボリックSAR", true, &[p("開始", 0.02, 0.001, 1.0, 0.01), p("加速", 0.02, 0.001, 1.0, 0.01), p("最大", 0.2, 0.01, 1.0, 0.01)]),
     d("supertrend", "Supertrend", "スーパートレンド", true, &[p("ATR期間", 10.0, 1.0, 500.0, 1.0), p("倍率", 3.0, 0.1, 20.0, 0.1)]),
-    d("vwap", "VWAP", "出来高加重平均価格(日次)", true, &[]),
+    d("vwap", "VWAP", "出来高加重平均価格(日次)", true, &[p("区切り(UTCの時)", 0.0, 0.0, 23.0, 1.0)]),
     d("pivot", "Pivot High/Low", "高値・安値の節目", true, &[p("左右の本数", 5.0, 1.0, 100.0, 1.0)]),
     d("volume", "Volume", "出来高", false, &[p("MA期間", 20.0, 1.0, 500.0, 1.0)]),
+    d("delta", "Volume Delta", "売り買いの差(Binance だけ)", false, &[p("MA期間", 20.0, 1.0, 500.0, 1.0)]),
+    d("cvd", "CVD", "売り買いの差の積み上げ(Binance だけ)", false, &[]),
     d("rsi", "RSI", "相対力指数", false, &[len(14.0), SRC]),
     d("macd", "MACD", "MACD", false, &[p("短期", 12.0, 1.0, 500.0, 1.0), p("長期", 26.0, 1.0, 500.0, 1.0), p("シグナル", 9.0, 1.0, 500.0, 1.0)]),
     d("stoch", "Stochastic", "ストキャスティクス", false, &[p("%K", 14.0, 1.0, 500.0, 1.0), p("平滑", 3.0, 1.0, 100.0, 1.0), p("%D", 3.0, 1.0, 100.0, 1.0)]),
@@ -151,7 +153,8 @@ fn zip2(a: &[f64], b: &[f64], f: impl Fn(f64, f64) -> f64) -> Vec<f64> {
 }
 
 /// 指標を計算する。params は ALL の定義順。足りない分は既定値で補う。
-pub fn compute(id: &str, params: &[f64], bars: &[Bar]) -> IndicatorOutput {
+/// up / down は上げ・下げを表す色(ローソク足と同じ色を渡す)。
+pub fn compute(id: &str, params: &[f64], bars: &[Bar], up: Rgba, down: Rgba) -> IndicatorOutput {
     let Some(def) = find(id) else { return IndicatorOutput::default() };
     let g = |i: usize| params.get(i).copied().filter(|x| x.is_finite()).unwrap_or_else(|| def.params.get(i).map(|p| p.default).unwrap_or(0.0));
     let u = |i: usize| g(i).max(1.0) as usize;
@@ -225,8 +228,8 @@ pub fn compute(id: &str, params: &[f64], bars: &[Bar]) -> IndicatorOutput {
         }
         "supertrend" => {
             let (line, dir) = ta::supertrend(&s.h, &s.l, &s.c, u(0), g(1));
-            let colors = dir.iter().map(|up| if *up { WAKATAKE } else { SHU }).collect();
-            let mut pl = Plot::line("Supertrend", line, WAKATAKE).with_colors(colors);
+            let colors = dir.iter().map(|rising| if *rising { up } else { down }).collect();
+            let mut pl = Plot::line("Supertrend", line, up).with_colors(colors);
             pl.width = 2.0;
             out.plots.push(pl);
         }
@@ -234,7 +237,7 @@ pub fn compute(id: &str, params: &[f64], bars: &[Bar]) -> IndicatorOutput {
             let mut v = vec![NAN; n];
             let (mut pv, mut vol, mut day) = (0.0, 0.0, i64::MIN);
             for i in 0..n {
-                let dnow = bars[i].t.div_euclid(86_400_000);
+                let dnow = (bars[i].t - g(0) as i64 * 3_600_000).div_euclid(86_400_000);
                 if dnow != day {
                     day = dnow;
                     pv = 0.0;
@@ -263,12 +266,25 @@ pub fn compute(id: &str, params: &[f64], bars: &[Bar]) -> IndicatorOutput {
             out.plots.push(Plot { kind: crate::PlotKind::MarkBelow, ..Plot::line("安値", lo, AI) });
         }
         "volume" => {
-            let colors = bars.iter().map(|b| if b.c >= b.o { alpha(WAKATAKE, 200) } else { alpha(SHU, 200) }).collect();
+            let colors = bars.iter().map(|b| if b.c >= b.o { alpha(up, 200) } else { alpha(down, 200) }).collect();
             // FX など出来高のない銘柄では、0 の線を引かずに空欄にする
             let has_volume = s.v.iter().any(|v| *v > 0.0);
             let vol = if has_volume { s.v.clone() } else { vec![NAN; n] };
             out.plots.push(Plot::hist("出来高", vol.clone(), NEZU).with_colors(colors));
             out.plots.push(Plot::line("MA", ta::sma(&vol, u(0)), YAMABUKI));
+        }
+        "delta" => {
+            let v: Vec<f64> = bars.iter().map(|b| b.delta().unwrap_or(NAN)).collect();
+            let colors = v.iter().map(|x| if *x >= 0.0 { alpha(up, 200) } else { alpha(down, 200) }).collect();
+            out.plots.push(Plot::hist("差", v.clone(), NEZU).with_colors(colors));
+            out.plots.push(Plot::line("MA", ta::sma(&v, u(0)), YAMABUKI));
+            out.hlines.push((0.0, alpha(NEZU, 90)));
+        }
+        "cvd" => {
+            // データの無い足では積み上げを止めず、そこだけ空ける
+            let mut acc = 0.0;
+            let v = bars.iter().map(|b| b.delta().map(|d| { acc += d; acc }).unwrap_or(NAN)).collect();
+            return one("CVD", v, ASAGI);
         }
         "rsi" => {
             out = one("RSI", ta::rsi(&s.src(g(1)), u(0)), FUJI);
@@ -280,10 +296,10 @@ pub fn compute(id: &str, params: &[f64], bars: &[Bar]) -> IndicatorOutput {
                 .map(|i| {
                     let rising = i > 0 && h[i] >= h[i - 1];
                     match (h[i] >= 0.0, rising) {
-                        (true, true) => WAKATAKE,
-                        (true, false) => alpha(WAKATAKE, 120),
-                        (false, false) => SHU,
-                        (false, true) => alpha(SHU, 120),
+                        (true, true) => up,
+                        (true, false) => alpha(up, 120),
+                        (false, false) => down,
+                        (false, true) => alpha(down, 120),
                     }
                 })
                 .collect();
@@ -325,8 +341,8 @@ pub fn compute(id: &str, params: &[f64], bars: &[Bar]) -> IndicatorOutput {
             let minus = zip2(&ta::rma(&mdm, len), &tr, |a, b| 100.0 * a / b);
             let dx = zip2(&plus, &minus, |a, b| if a + b == 0.0 { 0.0 } else { 100.0 * (a - b).abs() / (a + b) });
             out.plots.push(Plot::line("ADX", ta::rma(&dx, len), YAMABUKI));
-            out.plots.push(Plot::line("+DI", plus, WAKATAKE));
-            out.plots.push(Plot::line("-DI", minus, SHU));
+            out.plots.push(Plot::line("+DI", plus, up));
+            out.plots.push(Plot::line("-DI", minus, down));
             out.hlines.push((25.0, alpha(NEZU, 120)));
         }
         "obv" => return one("OBV", ta::obv(&s.c, &s.v), AI),
@@ -351,7 +367,7 @@ pub fn compute(id: &str, params: &[f64], bars: &[Bar]) -> IndicatorOutput {
         "ao" => {
             let m = s.hl2();
             let v = zip2(&ta::sma(&m, 5), &ta::sma(&m, 34), |a, b| a - b);
-            let colors = (0..n).map(|i| if i > 0 && v[i] < v[i - 1] { SHU } else { WAKATAKE }).collect();
+            let colors = (0..n).map(|i| if i > 0 && v[i] < v[i - 1] { down } else { up }).collect();
             out.plots.push(Plot::hist("AO", v, NEZU).with_colors(colors));
         }
         "cmf" => {
@@ -473,7 +489,7 @@ mod tests {
             .map(|i| {
                 let x = i as f64;
                 let c = 100.0 + (x * 0.3).sin() * 10.0 + x * 0.1;
-                Bar { t: i as i64 * 3_600_000, o: c - 0.5, h: c + 1.0, l: c - 1.5, c, v: 10.0 + (x * 0.7).cos().abs() * 5.0 }
+                Bar { t: i as i64 * 3_600_000, o: c - 0.5, h: c + 1.0, l: c - 1.5, c, v: 10.0 + (x * 0.7).cos().abs() * 5.0, buy: Some(5.0 + (x * 0.9).sin() * 4.0) }
             })
             .collect()
     }
@@ -482,7 +498,7 @@ mod tests {
     fn every_indicator_runs_and_has_values() {
         let bars = sample(400);
         for def in ALL {
-            let out = compute(def.id, &defaults(def), &bars);
+            let out = compute(def.id, &defaults(def), &bars, WAKATAKE, SHU);
             assert!(!out.plots.is_empty(), "{} が系列を返さない", def.id);
             for pl in &out.plots {
                 assert_eq!(pl.values.len(), bars.len(), "{} の長さ", def.id);
@@ -496,14 +512,14 @@ mod tests {
         // 足が少なくても落ちない
         for def in ALL {
             for k in 0..4 {
-                compute(def.id, &defaults(def), &bars[..k]);
+                compute(def.id, &defaults(def), &bars[..k], WAKATAKE, SHU);
             }
         }
     }
 
     #[test]
     fn rsi_range() {
-        let out = compute("rsi", &[14.0, 0.0], &sample(200));
+        let out = compute("rsi", &[14.0, 0.0], &sample(200), WAKATAKE, SHU);
         assert!(out.plots[0].values.iter().filter(|v| v.is_finite()).all(|v| (0.0..=100.0).contains(v)));
     }
 }

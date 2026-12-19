@@ -93,6 +93,11 @@ pub fn session_from_refresh(old: &Session, v: &Value, now_ms: i64) -> Option<Ses
 }
 
 /// Firebase の誤りを、読める文にする
+/// もう一度ログインしてもらわないと直らない誤りか(通信の失敗や混雑なら、あとで試し直せばよい)
+pub fn auth_lost(v: &Value) -> bool {
+    matches!(v["error"]["message"].as_str().unwrap_or("").split(' ').next().unwrap_or(""), "TOKEN_EXPIRED" | "INVALID_REFRESH_TOKEN" | "USER_NOT_FOUND" | "USER_DISABLED")
+}
+
 pub fn auth_error(v: &Value, status: u16) -> String {
     let code = v["error"]["message"].as_str().unwrap_or("");
     let ja = match code.split(' ').next().unwrap_or("") {

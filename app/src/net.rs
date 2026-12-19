@@ -12,6 +12,10 @@ pub enum NetMsg {
     Pushed(Result<String, PushErr>),
     /// Firebase にログインした・トークンを取り直した
     Auth(Result<Session, String>),
+    /// ログインが切れていて、トークンを取り直せない(もう一度ログインしてもらう)
+    AuthLost(String),
+    /// アラートの通知先に送った結果
+    Hook(Result<(), String>),
     /// ブラウザ版: 配っている場所に置かれた Firebase の設定(firebase-config.json)
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     FbConfig(Option<FbConfig>),
@@ -70,7 +74,12 @@ fn fire_fail(res: &ehttp::Response) -> String {
 }
 
 fn fail(res: &ehttp::Response) -> String {
-    let body = res.text().unwrap_or("").chars().take(200).collect::<String>();
+    let text = res.text().unwrap_or("").trim_start();
+    // 別のサーバーの案内ページ(HTML)をそのまま出しても読めない
+    if text.starts_with('<') {
+        return format!("HTTP {} {}", res.status, crate::t("(sumi-serve ではないサーバーから返事が来ました。同期の「サーバー」の欄を確かめてください)", "(the reply is not from sumi-serve; check the server address under Settings → Sync)"));
+    }
+    let body = text.chars().take(200).collect::<String>();
     format!("HTTP {} {}", res.status, body)
 }
 
@@ -212,6 +221,12 @@ impl Net {
         req.headers.insert("Content-Type", "application/x-www-form-urlencoded");
         let old = session.clone();
         self.fetch(req, move |res| {
+            if let Ok(r) = &res {
+                let v: Value = serde_json::from_slice(&r.bytes).unwrap_or(Value::Null);
+                if !r.ok && cloud::auth_lost(&v) {
+                    return NetMsg::AuthLost(cloud::auth_error(&v, r.status));
+                }
+            }
             NetMsg::Auth(match res {
                 Err(e) => Err(e),
                 Ok(r) => {
@@ -266,11 +281,17 @@ impl Net {
         });
     }
 
-    /// アラートが鳴ったことを、利用者が設定したURLへ知らせる(結果は見ない)
-    pub fn hook(&self, url: &str, body: Value) {
-        let mut req = ehttp::Request::post(url.trim(), body.to_string().into_bytes());
+    /// アラートが鳴ったことを、利用者が設定したURLへ知らせる
+    pub fn hook(&self, url: &str, text: &str, body: Value) {
+        let mut req = ehttp::Request::post(url.trim(), hook_body(url, text, body).to_string().into_bytes());
         req.headers.insert("Content-Type", "application/json");
-        ehttp::fetch(req, |_| {});
+        self.fetch(req, |res| {
+            NetMsg::Hook(match res {
+                Err(e) => Err(e),
+                Ok(r) if !r.ok => Err(fail(&r)),
+                Ok(_) => Ok(()),
+            })
+        });
     }
 
     /// Claude API (Messages) に問い合わせる。鍵は利用者が設定に入れたものだけを使う
@@ -320,6 +341,20 @@ impl Net {
     }
 }
 
+/// 通知の中身。Discord は content、Slack は text を読む。ほかの相手には、値段なども付けて送る
+fn hook_body(url: &str, text: &str, mut body: Value) -> Value {
+    let host = url.trim().split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+    if host.ends_with("discord.com") || host.ends_with("discordapp.com") {
+        return json!({ "content": text });
+    }
+    if host == "hooks.slack.com" {
+        return json!({ "text": text });
+    }
+    body["text"] = text.into();
+    body["content"] = text.into();
+    body
+}
+
 /// 応答から、画面に出す文章を取り出す
 pub fn reply_text(v: &Value) -> String {
     let mut out = String::new();
@@ -352,6 +387,14 @@ pub fn first_code_block(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webhook_bodies() {
+        let b = || json!({"symbol": "X", "price": 1.0});
+        assert_eq!(hook_body("https://discord.com/api/webhooks/1/a", "hi", b()), json!({"content": "hi"}));
+        assert_eq!(hook_body(" https://hooks.slack.com/services/a", "hi", b()), json!({"text": "hi"}));
+        assert_eq!(hook_body("https://my.example/x", "hi", b()), json!({"symbol": "X", "price": 1.0, "text": "hi", "content": "hi"}));
+    }
 
     #[test]
     fn reply_and_code_block() {

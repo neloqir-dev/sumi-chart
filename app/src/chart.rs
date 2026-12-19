@@ -58,6 +58,12 @@ pub struct Pane {
     grab: Option<(f64, f64)>,
     ctx_price: f64,
     ctx_time: i64,
+    /// 描画を動かし始めたときの、もとの点
+    grab_pts: Vec<(i64, f64)>,
+    /// 前に描いたときの最後の足(過去を見ているあいだに新しい足が来ても、見ている場所を動かさないため)
+    tail: Option<(u64, i64)>,
+    /// 指で押して開いた凡例の行(目・歯車・×を出しておく)
+    legend_open: Option<u64>,
     /// 次に描くとき、右端からこの長さ(ミリ秒)が収まるように幅を合わせる
     pub want_range: Option<i64>,
 }
@@ -82,8 +88,12 @@ pub struct Cx<'a> {
     pub draw_color: [u8; 4],
     /// すべての画面で共通の指標
     pub global: &'a mut Vec<IndCfg>,
-    /// リプレイ中は、この時刻より後の足を隠す
-    pub replay_cut: Option<i64>,
+    /// リプレイ中は、この時刻より後に起きたことを隠す(最後に見えている足が閉じた時刻)
+    pub replay_end: Option<i64>,
+    /// 別ウィンドウの中のチャートか
+    pub pop: bool,
+    /// リプレイを始められるか(ブラウザ版の、チャート1つだけの窓では始められない)
+    pub can_replay: bool,
     /// 比較する銘柄の足を引くための全データ
     pub feeds: &'a HashMap<(String, data::Tf), Feed>,
     /// 描いたあとも同じ道具のままにする
@@ -158,12 +168,17 @@ fn mono() -> FontId {
     FontId::monospace(11.0)
 }
 
+/// 右の目盛りの文字。桁の多い値段は、はみ出さない大きさにする
+fn axis_font(text: &str) -> FontId {
+    FontId::monospace(11.0 * (9.0 / text.chars().count().max(9) as f32).max(0.6))
+}
+
 fn dashed(shapes: &mut Vec<Shape>, a: Pos2, b: Pos2, stroke: Stroke) {
     shapes.extend(Shape::dashed_line(&[a, b], stroke, 4.0, 3.0));
 }
 
 fn tag(p: &egui::Painter, right_center: Pos2, text: &str, bg: Color32, fg: Color32) {
-    let g = p.layout_no_wrap(text.to_string(), mono(), fg);
+    let g = p.layout_no_wrap(text.to_string(), axis_font(text), fg);
     let r = Rect::from_min_size(pos2(right_center.x - AXIS_W + 1.0, right_center.y - 8.0), vec2(AXIS_W - 1.0, 16.0));
     p.rect_filled(r, 1.0, bg);
     p.galley(pos2(r.left() + 5.0, r.center().y - g.size().y / 2.0), g, fg);
@@ -185,6 +200,23 @@ fn ticks(ym: &YMap) -> Vec<f64> {
     if ym.log {
         let (lo, hi) = (ym.lo.exp(), ym.hi.exp());
         let mut last_y = f32::MAX;
+        // 幅が狭いときは 1・2・3・5 の刻みでは1つも入らないので、ふつうの目盛りと同じ、きりのよい幅で刻む
+        if hi / lo.max(1e-300) < 8.0 {
+            let step = nice_step((hi - lo) / (h as f64 / 46.0).max(1.0) / 2.0);
+            let mut v = (lo / step).ceil() * step;
+            for _ in 0..400 {
+                if v > hi {
+                    break;
+                }
+                let y = ym.y(v);
+                if (last_y - y).abs() >= 34.0 {
+                    out.push(v);
+                    last_y = y;
+                }
+                v += step;
+            }
+            return out;
+        }
         let mut d = lo.log10().floor() as i32;
         while 10f64.powi(d) <= hi && out.len() < 60 {
             for m in [1.0, 1.5, 2.0, 3.0, 5.0, 7.0] {
@@ -211,13 +243,25 @@ fn ticks(ym: &YMap) -> Vec<f64> {
     out
 }
 
+/// 画面の高さに見合った細かさに丸める(右クリックした場所の値段に、意味のない端数を残さない)
+fn round_to(v: f64, span: f64) -> f64 {
+    if !(span > 0.0) || !span.is_finite() {
+        return v;
+    }
+    let d = (4.0 - span.log10().ceil()).clamp(0.0, 14.0) as i32;
+    let k = 10f64.powi(d);
+    (v * k).round() / k
+}
+
 fn fmt_axis(v: f64, span: f64) -> String {
     if v.abs() >= 1e6 && span >= 1e5 {
         return fmt_compact(v);
     }
-    let d = if span >= 500.0 { 0 } else if span >= 20.0 { 1 } else if span >= 1.0 { 2 } else if span >= 0.05 { 3 } else if span >= 0.0005 { 5 } else { 8 };
+    let d = if span >= 500.0 { 0 } else if span >= 20.0 { 1 } else if span >= 1.0 { 2 } else if span >= 0.05 { 3 } else if span >= 0.0005 { 5 } else { ((-span.max(1e-12).log10()).ceil() as usize + 2).min(14) };
+    // 0 に丸まる値が「-0」にならないようにする
+    let v = if v.abs() < 0.5 * 10f64.powi(-(d as i32)) { 0.0 } else { v };
     let s = format!("{v:.d$}");
-    if s.len() > 9 { fmt_compact(v) } else { s }
+    if s.len() > 9 && v.abs() >= 1000.0 { fmt_compact(v) } else { s }
 }
 
 enum Step {
@@ -239,6 +283,84 @@ fn time_step(tf_ms: i64, bw: f32) -> Step {
         }
     }
     Step::Months(240)
+}
+
+/// 日足より長い足の日付。データ元によって足の時刻が前の日の 21〜23 時(UTC)になるので、その分を送って数える。
+/// 表示の時差では動かさない(日付は取引所の日付)
+fn day_of(ms: i64) -> timefmt::DateTime {
+    timefmt::to_datetime(ms + 3 * 3_600_000, 0)
+}
+
+/// リプレイで、end の時点までに見えていた足。
+/// 途中までしか進んでいない足は、細かい足から作り直す。細かい足が無ければ出さない(先の高値・安値を見せないため)
+pub fn replay_bars(all: &[Bar], tf: data::Tf, end: i64, sym: &str, feeds: &HashMap<(String, data::Tf), Feed>) -> Vec<Bar> {
+    let k = all.partition_point(|b| b.t < end);
+    if k == 0 {
+        return Vec::new();
+    }
+    let last = all[k - 1];
+    let close = all.get(k).map(|b| b.t).unwrap_or(i64::MAX).min(tf.end(last.t));
+    if close <= end {
+        return all[..k].to_vec();
+    }
+    let mut out = all[..k - 1].to_vec();
+    // 足が閉じた時刻が end までの、いちばん細かい足を探す
+    let fine = data::Tf::ALL.iter().filter(|t| t.ms() < tf.ms()).filter_map(|t| feeds.get(&(sym.to_string(), *t)).map(|f| (*t, f))).find_map(|(t, f)| {
+        let part: Vec<Bar> = f.bars.iter().skip(f.bars.partition_point(|b| b.t < last.t)).take_while(|b| t.end(b.t) <= end).copied().collect();
+        // 足の始まりから揃っているものだけを使う
+        (part.first().is_some_and(|b| b.t < last.t + t.ms()) && f.coarse_before.is_none_or(|c| c <= last.t)).then_some(part)
+    });
+    if let Some(part) = fine {
+        out.extend(sumi_core::aggregate_by(&part, |_| last.t));
+    }
+    out
+}
+
+/// 上位の足。いまの足(raw)をまとめ、それより前は上位の足のデータ(older)でつなぐ。
+/// 返すのは (足, raw の各足が入る上位の足の番号)
+fn higher_bars(raw: &[Bar], tf: data::Tf, older: &[Bar]) -> (Vec<Bar>, Vec<usize>) {
+    let groups = sumi_core::aggregate_by(raw, |t| tf.start(t));
+    // いちばん古いまとまりは途中から始まっているかもしれないので、上位の足があればそちらを使う
+    let shift = if tf == data::Tf::W1 || tf == data::Tf::Mo1 { 24 } else if tf == data::Tf::D1 { 3 } else { 0 } * 3_600_000;
+    let first = groups.get(1).or(groups.first()).map(|b| b.t).unwrap_or(0);
+    let mut out: Vec<Bar> = if groups.len() > 1 { older.iter().filter(|b| tf.start(b.t + shift) < first).copied().collect() } else { Vec::new() };
+    let skip = (!out.is_empty()) as usize;
+    let base = out.len();
+    out.extend_from_slice(&groups[skip.min(groups.len())..]);
+    let mut g = 0;
+    let at = raw.iter().map(|b| {
+        let st = tf.start(b.t);
+        while g + 1 < groups.len() && groups[g].t != st {
+            g += 1;
+        }
+        (base + g).saturating_sub(skip)
+    }).collect();
+    (out, at)
+}
+
+/// 上位の足で計算した指標を、いまの足に並べ直す。
+/// まだ閉じていない上位の足の値は出さず、閉じたところで新しい値に変わる(最新の足だけは、いまの途中の値)
+fn spread(out: &mut IndicatorOutput, at: &[usize]) {
+    let n = at.len();
+    let last = |i: usize| i + 1 == n || at[i + 1] != at[i];
+    let pick = |i: usize| if last(i) { Some(at[i]) } else { at[i].checked_sub(1) };
+    let per = (n as f64 / (at.last().zip(at.first()).map(|(b, a)| b - a + 1).unwrap_or(1)) as f64).round() as i32;
+    for pl in &mut out.plots {
+        let mark = matches!(pl.kind, PlotKind::MarkAbove | PlotKind::MarkBelow);
+        pl.values = (0..n).map(|i| pick(i).filter(|_| !mark || last(i)).and_then(|k| pl.values.get(k)).copied().unwrap_or(f64::NAN)).collect();
+        if let Some(c) = &pl.colors {
+            pl.colors = Some((0..n).map(|i| pick(i).and_then(|k| c.get(k)).copied().unwrap_or([0, 0, 0, 0])).collect());
+        }
+        pl.offset *= per.max(1);
+    }
+    if let Some(bg) = &out.bg {
+        out.bg = Some((0..n).map(|i| pick(i).and_then(|k| bg.get(k)).copied().unwrap_or([0, 0, 0, 0])).collect());
+    }
+}
+
+/// 描画の点が入る足の番号。時間足を長くしたときに、次の足の側へずれないよう、その時刻を含む足に付ける
+fn bar_idx(bars: &[Bar], t: i64, tf_ms: i64) -> f64 {
+    (time_to_idx(bars, t, tf_ms) + 1e-6).floor()
 }
 
 fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -353,7 +475,7 @@ fn draw_icon(p: &egui::Painter, r: Rect, kind: u8, col: Color32) {
 
 impl Pane {
     pub fn new(cfg: PaneCfg) -> Self {
-        Pane { cfg, right_off: 8.0, bw: 7.0, y_manual: None, cache: HashMap::new(), ha: (0, Vec::new()), drag: Drag::None, grab: None, ctx_price: 0.0, ctx_time: 0, want_range: None }
+        Pane { cfg, right_off: 8.0, bw: 7.0, y_manual: None, cache: HashMap::new(), ha: (0, Vec::new()), drag: Drag::None, grab: None, ctx_price: 0.0, ctx_time: 0, grab_pts: Vec::new(), tail: None, legend_open: None, want_range: None }
     }
 
     pub fn reset_view(&mut self) {
@@ -361,7 +483,8 @@ impl Pane {
         self.y_manual = None;
     }
 
-    fn compute(ind: &IndCfg, bars: &[Bar], cx: &mut Cx, key: u64) -> Cached {
+    fn compute(ind: &IndCfg, raw: &[Bar], higher: Option<(Vec<Bar>, Vec<usize>)>, cx: &mut Cx, key: u64) -> Cached {
+        let bars = higher.as_ref().map(|h| &h.0[..]).unwrap_or(raw);
         let mut c = Cached { key, name: String::new(), overlay: false, out: IndicatorOutput::default(), err: None, inputs: Vec::new(), backtest: None };
         match &ind.kind {
             IndKind::Builtin(id) => {
@@ -369,10 +492,10 @@ impl Pane {
                     c.err = Some(format!("'{id}' は不明な指標です"));
                     return c;
                 };
-                let ps: Vec<String> = def.params.iter().zip(&ind.params).filter(|(d, _)| d.name != indicators::SRC.name).map(|(_, v)| format!("{}", (v * 1000.0).round() / 1000.0)).collect();
+                let ps: Vec<String> = def.params.iter().zip(&ind.params).filter(|(d, v)| d.name != indicators::SRC.name && !(id == "vwap" && **v == 0.0)).map(|(_, v)| format!("{}", (v * 1000.0).round() / 1000.0)).collect();
                 c.name = if ps.is_empty() { def.name.to_string() } else { format!("{} {}", def.name, ps.join(",")) };
                 c.overlay = def.overlay;
-                c.out = indicators::compute(id, &ind.params, bars);
+                c.out = indicators::compute(id, &ind.params, bars, cx.th.up.to_array(), cx.th.down.to_array());
             }
             IndKind::Script(name) => {
                 c.name = name.clone();
@@ -386,7 +509,8 @@ impl Pane {
                     *entry = (h, sumi_core::script::compile(&doc.src));
                 }
                 match &entry.1 {
-                    Ok(sc) => match sc.run(bars, &ind.params) {
+                    // 売買の検証は、約定をいまの足で数えるので、上位の足では計算しない
+                    Ok(sc) => match sc.run(bars, &ind.params).and_then(|r| if r.backtest.is_some() && higher.is_some() { sc.run(raw, &ind.params) } else { Ok(r) }) {
                         Ok(r) => {
                             c.name = r.name;
                             c.overlay = r.overlay;
@@ -398,6 +522,12 @@ impl Pane {
                     },
                     Err(e) => c.err = Some(e.clone()),
                 }
+            }
+        }
+        if let Some((_, at)) = higher.as_ref().filter(|_| c.backtest.is_none()) {
+            spread(&mut c.out, at);
+            if let Some(tf) = ind.tf {
+                c.name = format!("{} · {}", c.name, tf.label());
             }
         }
         for (k, pl) in c.out.plots.iter_mut().enumerate() {
@@ -442,11 +572,9 @@ impl Pane {
         }
 
         let all: &[Bar] = feed.map(|f| &f.bars[..]).unwrap_or(&[]);
-        let raw: &[Bar] = match cx.replay_cut {
-            Some(cut) if !all.is_empty() => &all[..all.partition_point(|b| b.t <= cut).clamp(1, all.len())],
-            _ => all,
-        };
-        let data_key = hash_of((&self.cfg.symbol, self.cfg.tf, feed.map(|f| f.version).unwrap_or(0), raw.len()));
+        let cut_bars = cx.replay_end.map(|end| replay_bars(all, self.cfg.tf, end, &self.cfg.symbol, cx.feeds));
+        let raw: &[Bar] = cut_bars.as_deref().unwrap_or(all);
+        let data_key = hash_of((&self.cfg.symbol, self.cfg.tf, feed.map(|f| f.version).unwrap_or(0), raw.len(), raw.last().map(|b| (b.c.to_bits(), b.v.to_bits())), cx.th.up, cx.th.down));
         let tf_ms = self.cfg.tf.ms();
         let sym = self.cfg.symbol.clone();
 
@@ -457,8 +585,13 @@ impl Pane {
                 _ => 0,
             };
             let key = hash_of((data_key, ind.params.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), src_hash, &ind.colors, ind.width.to_bits()));
+            let htf = ind.tf.filter(|t| t.ms() > tf_ms);
+            let older: &[Bar] = htf.and_then(|t| cx.feeds.get(&(sym.clone(), t))).map(|f| &f.bars[..]).unwrap_or(&[]);
+            // 上位の足は、いまの足より前の分しか使わないので、古い方が増えたときだけ計算し直す
+            let key = hash_of((key, htf, older.first().map(|b| b.t), htf.map(|t| older.partition_point(|b| b.t < t.start(raw.first().map(|b| b.t).unwrap_or(0))))));
             if self.cache.get(&ind.uid).map(|c| c.key) != Some(key) {
-                let c = Self::compute(ind, raw, cx, key);
+                let higher = htf.filter(|_| !raw.is_empty()).map(|t| higher_bars(raw, t, older));
+                let c = Self::compute(ind, raw, higher, cx, key);
                 self.cache.insert(ind.uid, c);
             }
         }
@@ -488,6 +621,7 @@ impl Pane {
         if n == 0 {
             let (msg, err) = match feed.map(|f| &f.status) {
                 Some(Status::Error(e)) => (e.clone(), true),
+                _ if cx.replay_end.is_some() && !all.is_empty() => (t("リプレイのこの時点では、まだ足がありません", "No bars yet at this point of the replay").to_string(), false),
                 _ if sym.is_empty() => (t("銘柄を入力してください", "Enter a symbol").to_string(), false),
                 _ => (t("読み込み中…", "Loading…").to_string(), false),
             };
@@ -504,6 +638,12 @@ impl Pane {
             return out;
         }
 
+        // 過去を見ているあいだに新しい足が来ても、見ている場所を動かさない
+        let series = hash_of((&sym, self.cfg.tf, cx.replay_end.is_some()));
+        if let Some((_, t0)) = self.tail.filter(|(k, _)| *k == series && self.right_off < 0.0) {
+            self.right_off -= (n - bars.partition_point(|b| b.t <= t0)) as f64;
+        }
+        self.tail = Some((series, bars[n - 1].t));
         if let Some(span) = self.want_range.take() {
             let from = bars[n - 1].t.saturating_sub(span);
             let cnt = (n - bars.partition_point(|b| b.t < from)).max(5);
@@ -581,7 +721,9 @@ impl Pane {
             hi = hi.max(1e-12).ln();
         }
         let pad = ((hi - lo) * 0.08).max(hi.abs() * 1e-6).max(1e-9);
-        let auto = (lo - pad, hi + pad);
+        // 上の見出しの行(銘柄・四本値)にローソク足が重ならないよう、上を少し広く空ける
+        let room = (30.0 / (main.height() as f64).max(60.0)).min(0.2);
+        let auto = (lo - pad, hi + pad.max((hi - lo + pad) * room / (1.0 - room)));
         let (ylo, yhi) = self.y_manual.unwrap_or(auto);
         let mut ym = YMap { top: main.top() + 4.0, bot: main.bottom() - 4.0, lo: ylo, hi: yhi, log };
         if resp.dragged() {
@@ -606,11 +748,13 @@ impl Pane {
         }
 
         // ── 描画ツールの操作 ──
+        let cx_tool = &cx.tool.clone();
         let to_point = |q: Pos2, magnet: bool| -> (i64, f64) {
-            let idx = xm.idx(q.x);
+            // 点は足の上に置く(ブラシだけは、なぞったとおり)
+            let idx = if *cx_tool == Tool::Brush { xm.idx(q.x) } else { xm.idx(q.x).round() };
             let mut price = ym.inv(q.y);
             if magnet {
-                let k = idx.round();
+                let k = idx;
                 if k >= 0.0 && (k as usize) < n {
                     let b = &bars[k as usize];
                     let best = [b.o, b.h, b.l, b.c].into_iter().min_by(|a, c| (ym.y(*a) - q.y).abs().total_cmp(&(ym.y(*c) - q.y).abs())).unwrap();
@@ -621,7 +765,12 @@ impl Pane {
             }
             (idx_to_time(bars, idx, tf_ms), price)
         };
-        let to_screen = |pt: &(i64, f64)| pos2(xm.x(time_to_idx(bars, pt.0, tf_ms)), ym.y(pt.1));
+        let to_screen = |pt: &(i64, f64)| pos2(xm.x(bar_idx(bars, pt.0, tf_ms)), ym.y(pt.1));
+        let brush_screen = |pt: &(i64, f64)| pos2(xm.x(time_to_idx(bars, pt.0, tf_ms)), ym.y(pt.1));
+        let screen_of = |d: &Drawing| -> Vec<Pos2> { if d.kind == Tool::Brush { d.pts.iter().map(brush_screen).collect() } else { d.pts.iter().map(to_screen).collect() } };
+        // 指はマウスより太いので、つかめる範囲を広げる
+        let touch = ui.input(|i| i.any_touches());
+        let (grab_r, hit_r) = if touch { (18.0, 13.0) } else { (9.0, 6.0) };
         let in_main = |q: Pos2| main.contains(q);
         let tool = *cx.tool;
         let mut commit: Option<Drawing> = None;
@@ -635,13 +784,13 @@ impl Pane {
                 if resp.dragged() && self.drag == Drag::Draw {
                     if let Some(q) = press.filter(|q| in_main(*q)) {
                         let pt = to_point(q, false);
-                        if cx.pending.last().map(|l| (to_screen(l) - q).length() > 2.5).unwrap_or(true) {
+                        if cx.pending.last().map(|l| (brush_screen(l) - q).length() > 2.5).unwrap_or(true) {
                             cx.pending.push(pt);
                         }
                     }
                 }
                 if resp.drag_stopped() && cx.pending.len() > 1 {
-                    commit = Some(Drawing { kind: tool, pts: std::mem::take(cx.pending), color: cx.draw_color, width: 1.5, text: String::new() });
+                    commit = Some(Drawing { kind: tool, pts: std::mem::take(cx.pending), color: cx.draw_color, width: 1.5, text: String::new(), id: crate::rand_id() });
                 }
             } else {
                 let need = tool.points();
@@ -659,7 +808,7 @@ impl Pane {
                     cx.pending.push(to_point(q, cx.magnet));
                     if cx.pending.len() >= need {
                         let text = if tool == Tool::Text { t("テキスト", "Text").to_string() } else { String::new() };
-                        commit = Some(Drawing { kind: tool, pts: std::mem::take(cx.pending), color: cx.draw_color, width: 1.5, text });
+                        commit = Some(Drawing { kind: tool, pts: std::mem::take(cx.pending), color: cx.draw_color, width: 1.5, text, id: crate::rand_id() });
                     }
                 }
             }
@@ -679,11 +828,13 @@ impl Pane {
             }
         } else if !cx.lock && !cx.hide_draw {
             // 選択と移動
-            let list = cx.drawings.entry(sym.clone()).or_default();
+            // 描画の無い銘柄に空の入れ物を作らない(作ると「変わった」と見なされ、やり直しが消える)
+            let mut none = Vec::new();
+            let list = cx.drawings.get_mut(&sym).unwrap_or(&mut none);
             let hit_body = |q: Pos2, list: &Vec<Drawing>| -> Option<usize> {
                 (0..list.len()).rev().find(|&k| {
-                    let sp: Vec<Pos2> = list[k].pts.iter().map(&to_screen).collect();
-                    geom(&list[k], &sp, main, &ym).iter().any(|s| seg_dist(q, s[0], s[1]) < 6.0)
+                    let sp = screen_of(&list[k]);
+                    geom(&list[k], &sp, main, &ym).iter().any(|s| seg_dist(q, s[0], s[1]) < hit_r)
                 })
             };
             if resp.clicked() {
@@ -694,13 +845,16 @@ impl Pane {
             if resp.drag_started() && self.drag == Drag::Pan {
                 if let Some(q) = press.filter(|q| in_main(*q)) {
                     let sel = cx.selected.as_ref().filter(|s| s.0 == sym).map(|s| s.1).filter(|k| *k < list.len());
-                    let handle = sel.and_then(|k| list[k].pts.iter().position(|pt| (to_screen(pt) - q).length() < 9.0));
+                    let handle = sel.and_then(|k| list[k].pts.iter().position(|pt| (to_screen(pt) - q).length() < grab_r));
                     if let (Some(h), true) = (handle, sel.is_some_and(|k| list[k].kind != Tool::Brush)) {
                         self.drag = Drag::Handle(h);
+                        // 動かし始めで横スクロールした分を戻す
+                        self.right_off += (dd.x / self.bw) as f64;
                     } else if let Some(k) = hit_body(q, list) {
                         *cx.selected = Some((sym.clone(), k));
                         self.drag = Drag::Move;
                         self.grab = Some((xm.idx(q.x), ym.inv(q.y)));
+                        self.grab_pts = list[k].pts.clone();
                         // 動かし始めで横スクロールした分を戻す
                         self.right_off += (dd.x / self.bw) as f64;
                     }
@@ -713,11 +867,11 @@ impl Pane {
                         Drag::Move => {
                             let (gi, gp) = self.grab.unwrap_or((xm.idx(q.x), ym.inv(q.y)));
                             let (ci, cp) = (xm.idx(q.x), ym.inv(q.y));
-                            for pt in &mut list[k].pts {
-                                pt.0 = idx_to_time(bars, time_to_idx(bars, pt.0, tf_ms) + (ci - gi), tf_ms);
-                                pt.1 = if log { pt.1 * (cp / gp) } else { pt.1 + (cp - gp) };
-                            }
-                            self.grab = Some((ci, cp));
+                            // もとの位置から、足の本数ぶんだけ動かす(少しずつ足すと、ずれがたまる)
+                            let brush = list[k].kind == Tool::Brush;
+                            let by = if brush { ci - gi } else { (ci - gi).round() };
+                            let at = |t: i64| if brush { time_to_idx(bars, t, tf_ms) } else { bar_idx(bars, t, tf_ms) };
+                            list[k].pts = self.grab_pts.iter().map(|o| (if by == 0.0 { o.0 } else { idx_to_time(bars, at(o.0) + by, tf_ms) }, if log { o.1 * (cp / gp) } else { o.1 + (cp - gp) })).collect();
                         }
                         _ => {}
                     }
@@ -728,7 +882,7 @@ impl Pane {
             self.drag = Drag::None;
             self.grab = None;
         }
-        if resp.secondary_clicked() {
+        if resp.secondary_clicked() || resp.long_touched() {
             if let Some(q) = ptr {
                 self.ctx_price = ym.inv(fit(q.y, main.top(), main.bottom()));
                 self.ctx_time = idx_to_time(bars, fit(xm.idx(q.x).round(), 0.0, n as f64 - 1.0), tf_ms);
@@ -749,8 +903,9 @@ impl Pane {
                 cx.pending.clear();
                 *cx.tool = Tool::Cursor;
                 *cx.selected = None;
+                self.legend_open = None;
             }
-            self.right_off += (right as i32 - left as i32) as f64 * -5.0;
+            self.right_off += (right as i32 - left as i32) as f64 * 5.0;
         }
 
         // ── ここから描く ──
@@ -767,8 +922,9 @@ impl Pane {
         let step = time_step(tf_ms, self.bw);
         let mut tlabels: Vec<(f32, String, bool)> = Vec::new();
         let bucket = |ms: i64| -> (i64, timefmt::DateTime) {
-            let d = timefmt::to_datetime(ms, cx.tz_min);
-            let local = ms + cx.tz_min as i64 * 60_000;
+            let daily = tf_ms >= 86_400_000;
+            let d = if daily { day_of(ms) } else { timefmt::to_datetime(ms, cx.tz_min) };
+            let local = if daily { ms + 3 * 3_600_000 } else { ms + cx.tz_min as i64 * 60_000 };
             (
                 match step {
                     Step::Ms(s) if s >= 7 * 86_400_000 => (local.div_euclid(86_400_000) + 3).div_euclid(s / 86_400_000),
@@ -919,6 +1075,8 @@ impl Pane {
             let pal = indicators::PALETTE;
             let col = c32(pal[(k + 4) % pal.len()]);
             let cb: &[Bar] = cx.feeds.get(&(csym.clone(), self.cfg.tf)).map(|f| &f.bars[..]).unwrap_or(&[]);
+            let cb_cut = cx.replay_end.map(|end| replay_bars(cb, self.cfg.tf, end, csym, cx.feeds));
+            let cb = cb_cut.as_deref().unwrap_or(cb);
             let i0 = i_lo.min(n - 1);
             let j0 = cb.partition_point(|b| b.t <= bars[i0].t);
             if cb.is_empty() || j0 == 0 {
@@ -955,7 +1113,7 @@ impl Pane {
         let sel_here = cx.selected.as_ref().filter(|s| s.0 == sym).map(|s| s.1);
         if let Some(list) = cx.drawings.get(&sym).filter(|_| !cx.hide_draw) {
             for (k, d) in list.iter().enumerate() {
-                let sp: Vec<Pos2> = d.pts.iter().map(&to_screen).collect();
+                let sp = screen_of(d);
                 paint_drawing(&mp, d, &sp, main, &ym, &th, sel_here == Some(k), bars, tf_ms);
             }
         }
@@ -964,8 +1122,8 @@ impl Pane {
             if let (Some(q), true) = (ptr.filter(|q| in_main(*q)), tool != Tool::Brush) {
                 pts.push(to_point(q, cx.magnet));
             }
-            let d = Drawing { kind: tool, pts, color: cx.draw_color, width: 1.5, text: String::new() };
-            let sp: Vec<Pos2> = d.pts.iter().map(&to_screen).collect();
+            let d = Drawing { kind: tool, pts, color: cx.draw_color, width: 1.5, text: String::new(), id: 0 };
+            let sp = screen_of(&d);
             paint_drawing(&mp, &d, &sp, main, &ym, &th, true, bars, tf_ms);
         }
 
@@ -973,7 +1131,8 @@ impl Pane {
         let axis_x = main.right();
         p.line_segment([pos2(axis_x + 0.5, rect.top()), pos2(axis_x + 0.5, rect.bottom())], Stroke::new(1.0, th.line));
         for v in &yt {
-            p.text(pos2(axis_x + 6.0, ym.y(*v)), Align2::LEFT_CENTER, fmt_axis(*v, span), mono(), th.dim);
+            let txt = fmt_axis(*v, span);
+            p.text(pos2(axis_x + 6.0, ym.y(*v)), Align2::LEFT_CENTER, &txt, axis_font(&txt), th.dim);
         }
         let ty = rect.bottom() - TIME_H;
         p.line_segment([pos2(rect.left(), ty + 0.5), pos2(rect.right(), ty + 0.5)], Stroke::new(1.0, th.line));
@@ -996,7 +1155,8 @@ impl Pane {
         }
         let ly_c = fit(ly, main.top() + 8.0, main.bottom() - 8.0);
         tag(&p, pos2(rect.right(), ly_c), &fmt_price(last.c), last_col, Color32::WHITE);
-        let live = cx.replay_cut.is_none() && matches!(feed.map(|f| &f.status), Some(Status::Live | Status::Polling));
+        let stale = feed.and_then(|f| f.stale.as_ref().map(|e| (e.clone(), f.updated_ms))).filter(|_| cx.replay_end.is_none());
+        let live = cx.replay_end.is_none() && stale.is_none() && matches!(feed.map(|f| &f.status), Some(Status::Live | Status::Polling));
         if live {
             let rem = (raw[n - 1].t + tf_ms - cx.now_ms) / 1000;
             if rem > 0 && rem < tf_ms / 1000 + 1 {
@@ -1006,7 +1166,7 @@ impl Pane {
         }
 
         // ── データの始まりと、粗さが変わる境目 ──
-        if let Some(f) = feed.filter(|_| cx.replay_cut.is_none()) {
+        if let Some(f) = feed.filter(|_| cx.replay_end.is_none()) {
             let bw = self.bw;
             let note = |idx: f64, txt: &str| {
                 let x = xm.x(idx) - bw * 0.5;
@@ -1058,7 +1218,7 @@ impl Pane {
                     let j = i as i64 - pl.offset as i64;
                     if j >= 0 && (j as usize) < pl.values.len() {
                         let v = pl.values[j as usize];
-                        if v.is_finite() {
+                        if v.is_finite() && v.abs() < 1e200 {
                             lo = lo.min(v);
                             hi = hi.max(v);
                         }
@@ -1090,10 +1250,15 @@ impl Pane {
             sp.extend(sh.drain(..));
             let st = nice_step((sm.hi - sm.lo) / (r.height() as f64 / 30.0).max(1.0));
             let mut v = (sm.lo / st).ceil() * st;
-            while v <= sm.hi {
+            // 値がどうであっても、ここで止まらなくなることがないよう回数を区切る
+            for _ in 0..40 {
+                if !(v <= sm.hi) {
+                    break;
+                }
                 let y = sm.y(v);
                 if y > r.top() + 8.0 && y < r.bottom() - 6.0 {
-                    p.text(pos2(axis_x + 6.0, y), Align2::LEFT_CENTER, fmt_axis(v, sm.hi - sm.lo), mono(), th.dim);
+                    let txt = fmt_axis(v, sm.hi - sm.lo);
+                    p.text(pos2(axis_x + 6.0, y), Align2::LEFT_CENTER, &txt, axis_font(&txt), th.dim);
                 }
                 v += st;
             }
@@ -1117,7 +1282,7 @@ impl Pane {
             }
             p.extend(d);
             let label = if tf_ms >= 86_400_000 {
-                let dt = timefmt::to_datetime(bars[k].t, cx.tz_min);
+                let dt = day_of(bars[k].t);
                 format!("{}/{:02}/{:02}", dt.year, dt.month, dt.day)
             } else {
                 timefmt::fmt_full(bars[k].t, cx.tz_min)
@@ -1139,6 +1304,9 @@ impl Pane {
         let col = if b.c >= b.o { th.up } else { th.down };
         let mut x = main.left() + 8.0;
         let y0 = main.top() + 6.0;
+        // 文字の後ろに薄く背景色を敷いて、足と重なっても読めるようにする
+        let veil = p.add(Shape::Noop);
+        let under = |r: Rect| Shape::rect_filled(r, 2.0, th.bg.gamma_multiply(0.78));
         let head = p.text(pos2(x, y0), Align2::LEFT_TOP, data::display(&sym), FontId::proportional(14.0), th.text);
         x = head.right() + 6.0;
         let (dot, st_txt) = match feed.map(|f| &f.status) {
@@ -1148,17 +1316,40 @@ impl Pane {
             Some(Status::Static) => (th.dim, "CSV"),
             _ => (th.dim, t("接続中", "…")),
         };
-        let r2 = p.text(pos2(x, y0 + 2.5), Align2::LEFT_TOP, format!("{} · {}", self.cfg.tf.label(), st_txt), small(), th.dim);
+        let (dot, st_txt, st_col) = match (&stale, cx.replay_end) {
+            // 止まっている値段を、動いているように見せない
+            (Some((_, at)), _) if *at > 0 => {
+                let d = timefmt::to_datetime(*at, cx.tz_min);
+                let today = timefmt::to_datetime(cx.now_ms, cx.tz_min);
+                let when = if (d.year, d.month, d.day) == (today.year, today.month, today.day) { format!("{:02}:{:02}", d.hour, d.min) } else { format!("{}/{} {:02}:{:02}", d.month, d.day, d.hour, d.min) };
+                (th.up, format!("{} {when}", t("更新が止まっています 最後は", "not updating, last")), th.up)
+            }
+            (Some((e, _)), _) => (th.up, e.clone(), th.up),
+            (None, Some(_)) => (th.dim, t("リプレイ", "replay").to_string(), th.dim),
+            _ => (dot, st_txt.to_string(), th.dim),
+        };
+        let r2 = p.text(pos2(x, y0 + 2.5), Align2::LEFT_TOP, format!("{} · {}", self.cfg.tf.label(), st_txt), small(), st_col);
+        if let Some((e, _)) = &stale {
+            if ptr.is_some_and(|q| r2.expand(3.0).contains(q)) {
+                let g = p.layout_no_wrap(e.clone(), small(), th.text);
+                let at = r2.left_bottom() + vec2(0.0, 5.0);
+                p.rect_filled(Rect::from_min_size(at, g.size()).expand(4.0), 2.0, th.raised);
+                p.galley(at, g, th.text);
+            }
+        }
         p.circle_filled(pos2(r2.right() + 7.0, y0 + 9.0), 2.5, dot);
         x = r2.right() + 18.0;
-        if main.width() > 420.0 {
+        let wide = main.width() > 420.0;
+        if wide {
             for (k, v) in [(t("始", "O"), b.o), (t("高", "H"), b.h), (t("安", "L"), b.l), (t("終", "C"), b.c)] {
                 let a = p.text(pos2(x, y0 + 2.5), Align2::LEFT_TOP, k, small(), th.dim);
                 let bb = p.text(pos2(a.right() + 3.0, y0 + 2.5), Align2::LEFT_TOP, fmt_price(v), mono(), col);
                 x = bb.right() + 8.0;
             }
             p.text(pos2(x, y0 + 2.5), Align2::LEFT_TOP, format!("{chg:+.2}%"), mono(), col);
+            x += 62.0;
         }
+        p.set(veil, under(Rect::from_min_max(pos2(main.left() + 4.0, y0 - 1.0), pos2(x.min(main.right() - 2.0), y0 + 18.0))));
         if !cmp_legend.is_empty() {
             let i0 = i_lo.min(n - 1);
             let own = 100.0 * (bars[i_hi].c / raw[i0].c - 1.0);
@@ -1180,6 +1371,7 @@ impl Pane {
             let Some(c) = self.cache.get(&uid) else { continue };
             let visible = inds[ind].visible;
             let name_col = if c.err.is_some() { th.up } else if visible { th.text } else { th.dim };
+            let veil = p.add(Shape::Noop);
             let nr = p.text(pos, Align2::LEFT_CENTER, &c.name, small(), name_col);
             let mut x = nr.right() + 8.0;
             if inds[ind].global && cx.multi {
@@ -1198,10 +1390,22 @@ impl Pane {
                     x = p.text(pos2(x, pos.y), Align2::LEFT_CENTER, if c.overlay { fmt_price(v) } else { fmt_compact(v) }, mono(), c32([pc[0], pc[1], pc[2], 255])).right() + 7.0;
                 }
             }
-            let row = Rect::from_min_max(pos2(pos.x - 4.0, pos.y - 8.5), pos2(x + 58.0, pos.y + 8.5));
-            if ptr.is_some_and(|q| row.contains(q)) {
-                for (k, bx) in [x, x + 18.0, x + 36.0].into_iter().enumerate() {
-                    let br = Rect::from_min_size(pos2(bx, pos.y - 8.0), vec2(16.0, 16.0));
+            p.set(veil, under(Rect::from_min_max(pos2(pos.x - 4.0, pos.y - 8.0), pos2(x.min(main.right() - 2.0), pos.y + 8.0))));
+            // 目・歯車・× は、マウスなら重ねたとき、指なら行を押したときに出す。画面の右にはみ出すなら内側へ寄せる
+            let open = self.legend_open == Some(uid);
+            let step = if open { 30.0 } else { 18.0 };
+            let x = x.min(axis_x - 3.0 * step - 4.0);
+            let row = Rect::from_min_max(pos2(pos.x - 4.0, pos.y - 8.5), pos2(x + 3.0 * step + 4.0, pos.y + 8.5));
+            let label = Rect::from_min_max(row.min, pos2(x, row.max.y));
+            if resp.clicked() && press.is_some_and(|q| label.contains(q)) {
+                self.legend_open = if open { None } else { Some(uid) };
+            }
+            if open || ptr.is_some_and(|q| row.contains(q)) {
+                if open {
+                    p.rect_filled(Rect::from_min_size(pos2(x, pos.y - 12.0), vec2(3.0 * step, 24.0)), 3.0, th.panel);
+                }
+                for k in 0..3usize {
+                    let br = if open { Rect::from_min_size(pos2(x + k as f32 * step, pos.y - 13.0), vec2(step, 26.0)) } else { Rect::from_min_size(pos2(x + k as f32 * step, pos.y - 8.0), vec2(16.0, 16.0)) };
                     let r = ui.interact(br, id.with(("lg", uid, k)), Sense::click());
                     if r.hovered() {
                         p.rect_filled(br, 2.0, th.raised);
@@ -1225,20 +1429,21 @@ impl Pane {
         let ctx_price = self.ctx_price;
         resp.context_menu(|ui| {
             ui.set_min_width(210.0);
+            let ctx_price = round_to(ctx_price, span);
             if ui.button(format!("{}  {}", t("ここにアラート", "Add alert at"), fmt_price(ctx_price))).clicked() {
                 let cond = if ctx_price >= last.c { AlertCond::Above } else { AlertCond::Below };
-                cx.alerts.push(Alert { symbol: sym.clone(), price: ctx_price, cond, active: true, fired_at: None, last: None });
+                cx.alerts.push(Alert { symbol: sym.clone(), price: ctx_price, cond, active: true, fired_at: None, last: None, id: crate::rand_id() });
                 ui.close();
             }
             if ui.button(format!("{}  {}", t("ここに水平線", "Horizontal line at"), fmt_price(ctx_price))).clicked() {
-                cx.drawings.entry(sym.clone()).or_default().push(Drawing { kind: Tool::HLine, pts: vec![(last.t, ctx_price)], color: cx.draw_color, width: 1.5, text: String::new() });
+                cx.drawings.entry(sym.clone()).or_default().push(Drawing { kind: Tool::HLine, pts: vec![(last.t, ctx_price)], color: cx.draw_color, width: 1.5, text: String::new(), id: crate::rand_id() });
                 ui.close();
             }
-            if ui.button(t("ここからリプレイを始める", "Start replay from here")).clicked() {
+            if cx.can_replay && ui.button(t("ここからリプレイを始める", "Start replay from here")).clicked() {
                 out.replay_from = Some(self.ctx_time);
                 ui.close();
             }
-            if ui.button(t("別ウィンドウで開く(別のモニターへ)", "Open in a new window (other monitor)")).clicked() {
+            if !cx.pop && ui.button(t("別ウィンドウで開く(別のモニターへ)", "Open in a new window (other monitor)")).clicked() {
                 out.pop_out = true;
                 ui.close();
             }
@@ -1534,5 +1739,80 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
             p.circle_filled(*q, 4.5, th.bg);
             p.circle_stroke(*q, 4.5, Stroke::new(1.5, col));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data::Tf;
+
+    const H: i64 = 3_600_000;
+    fn bar(t: i64, c: f64) -> Bar {
+        Bar { t, o: c, h: c + 1.0, l: c - 1.0, c, v: 1.0, buy: None }
+    }
+
+    #[test]
+    fn log_axis_always_has_labels() {
+        for (lo, hi) in [(42_500.0f64, 48_500.0f64), (1.05, 1.09), (0.00001, 0.000012), (10.0, 9000.0), (100.0, 101.0)] {
+            let ym = YMap { top: 0.0, bot: 500.0, lo: lo.ln(), hi: hi.ln(), log: true };
+            let v = ticks(&ym);
+            assert!(v.len() >= 3 && v.iter().all(|x| *x >= lo * 0.999 && *x <= hi * 1.001), "{lo}..{hi}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn axis_has_no_minus_zero() {
+        assert_eq!(fmt_axis(-1e-12, 1000.0), "0");
+        assert_eq!(fmt_axis(-0.001, 30.0), "0.0");
+        assert_eq!(fmt_axis(0.0000123, 0.00001), "0.0000123");
+    }
+
+    #[test]
+    fn replay_never_shows_the_future() {
+        // 1時間足 0..8、4時間足はその全部を知っている
+        let h1: Vec<Bar> = (0..8).map(|i| bar(i * H, 100.0 + i as f64)).collect();
+        let h4 = sumi_core::aggregate_by(&h1, |t| Tf::H4.start(t));
+        let mut feeds = HashMap::new();
+        feeds.insert(("X".to_string(), Tf::H1), Feed::of(h1.clone()));
+        // 6時(5時の足が閉じた時点)まで進めたところ: 2本目の4時間足は、4時と5時の足だけでできている
+        let r = replay_bars(&h4, Tf::H4, 6 * H, "X", &feeds);
+        assert_eq!((r.len(), r[1].h, r[1].c), (2, 106.0, 105.0));
+        assert!(h4[1].h > r[1].h);
+        // 細かい足が無ければ、閉じていない足は出さない
+        assert_eq!(replay_bars(&h4, Tf::H4, 6 * H, "X", &HashMap::new()).len(), 1);
+        // ちょうど閉じたところでは、全部そろう
+        assert_eq!(replay_bars(&h4, Tf::H4, 8 * H, "X", &feeds), h4);
+        assert_eq!(replay_bars(&h1, Tf::H1, 3 * H, "X", &feeds).len(), 3);
+        assert!(replay_bars(&h4, Tf::H4, 0, "X", &feeds).is_empty());
+    }
+
+    #[test]
+    fn higher_timeframe_values_wait_for_the_close() {
+        let h1: Vec<Bar> = (0..10).map(|i| bar(i * H, i as f64)).collect();
+        let (hi, at) = higher_bars(&h1, Tf::H4, &[]);
+        assert_eq!((hi.len(), at.clone()), (3, vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2]));
+        let mut o = IndicatorOutput { plots: vec![Plot::line("c", hi.iter().map(|b| b.c).collect(), [0; 4]).with_offset(1)], ..Default::default() };
+        spread(&mut o, &at);
+        let v = &o.plots[0].values;
+        assert!(v[0].is_nan() && v[2].is_nan());
+        // 4時間足が閉じる3時の足で 3 になり、次が閉じるまでそのまま。最新の足は途中の値
+        assert_eq!(v[3..].to_vec(), vec![3.0, 3.0, 3.0, 3.0, 7.0, 7.0, 9.0]);
+        assert_eq!(o.plots[0].offset, 3);
+        // 前の分は、上位の足のデータでつなぐ。途中から始まる古いまとまりは置き換える
+        let late: Vec<Bar> = (2..10).map(|i| bar(i * H, i as f64)).collect();
+        let older: Vec<Bar> = (-5..2).map(|i| bar(i * 4 * H, 50.0)).collect();
+        let (hi, at) = higher_bars(&late, Tf::H4, &older);
+        assert_eq!(hi.iter().map(|b| b.t / H).collect::<Vec<_>>(), vec![-20, -16, -12, -8, -4, 0, 4, 8]);
+        assert_eq!((at[0], at[2], *at.last().unwrap()), (5, 6, 7));
+        assert_eq!(hi[5].c, 50.0);
+    }
+
+    #[test]
+    fn anchors_stay_on_the_bar_that_contains_them() {
+        let h4: Vec<Bar> = (0..5).map(|i| bar(i * 4 * H, 1.0)).collect();
+        assert_eq!(bar_idx(&h4, 7 * H, 4 * H), 1.0);
+        assert_eq!(bar_idx(&h4, 8 * H, 4 * H), 2.0);
+        assert_eq!(day_of(1_704_067_200_000 - 3 * H).day, 1);
     }
 }

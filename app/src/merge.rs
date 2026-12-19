@@ -6,7 +6,8 @@
 //!
 //! 配列の扱い:
 //! - `uid` を持つもの(指標)・`name` を持つもの(リスト・スクリプト・テンプレート)は、その値で同じ項目を見分ける
-//! - 文字列や、見分ける印のない中身(描画・アラート・リストの銘柄)は、中身そのもので見分ける(足した・消したを両方生かす)
+//! - `id` を持つもの(描画・アラート)は、その番号で見分ける。線を動かしても同じ線として扱える
+//! - 文字列や、見分ける印のない中身(リストの銘柄)は、中身そのもので見分ける(足した・消したを両方生かす)
 //! - 数の並び(指標の設定値・色・座標など)は1つの値として扱う
 //! - `panes`(画面の並び)は位置で対応させる
 //!
@@ -14,6 +15,7 @@
 
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 pub fn merge3(base: &Value, local: &Value, remote: &Value) -> Value {
     merge_at(&mut Vec::new(), base, local, remote)
@@ -77,8 +79,42 @@ fn merge_opt(path: &mut Vec<String>, b: Option<&Value>, l: Option<&Value>, r: Op
     }
 }
 
+/// 番号の無い描画・アラート(以前の版のもの)に番号を付ける。
+/// どの端末で付けても同じ番号になるよう、中身から作る
+pub fn fill_ids(doc: &mut Value) {
+    fn fill(list: &mut Vec<Value>, seed: &str, keys: &[&str]) {
+        let mut seen: HashMap<u64, u64> = HashMap::new();
+        for v in list {
+            if !v.is_object() || v["id"].as_u64().is_some_and(|i| i > 0) {
+                continue;
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            seed.hash(&mut h);
+            for k in keys {
+                v[*k].to_string().hash(&mut h);
+            }
+            let k = h.finish();
+            let n = seen.entry(k).or_insert(0);
+            *n += 1;
+            // JSON にしてもずれないよう 2^53 より小さくする
+            v["id"] = (((k ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 11).max(1)).into();
+        }
+    }
+    if let Some(m) = doc["drawings"].as_object_mut() {
+        for (sym, list) in m {
+            if let Some(l) = list.as_array_mut() {
+                fill(l, sym, &["kind", "pts"]);
+            }
+        }
+    }
+    if let Some(l) = doc["alerts"].as_array_mut() {
+        fill(l, "alert", &["symbol", "price", "cond"]);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Key {
+    Id,
     Uid,
     Name,
     /// 中身そのもの
@@ -90,6 +126,9 @@ fn item_key(b: &[Value], l: &[Value], r: &[Value]) -> Option<Key> {
     let all = || b.iter().chain(l).chain(r);
     if all().next().is_none() {
         return None;
+    }
+    if all().all(|v| v.get("id").and_then(|u| u.as_u64()).is_some_and(|u| u > 0)) {
+        return Some(Key::Id);
     }
     if all().all(|v| v.get("uid").is_some_and(|u| u.is_u64())) {
         return Some(Key::Uid);
@@ -110,6 +149,7 @@ fn keyed(key: Key, items: &[Value]) -> Vec<String> {
         .iter()
         .map(|v| {
             let k = match key {
+                Key::Id => format!("i{}", v["id"]),
                 Key::Uid => format!("u{}", v["uid"]),
                 Key::Name => format!("n{}", v["name"]),
                 Key::Whole => format!("w{v}"),
@@ -219,6 +259,31 @@ mod tests {
         assert_eq!(m["panes"][0]["inds"], json!([{"uid": 1, "params": [50.0, 0.0]}]));
         assert_eq!(m["theme"], json!("Washi"));
         assert_eq!(m["next_uid"], json!(15));
+    }
+
+    #[test]
+    fn moving_the_same_line_on_both_sides_keeps_one_line() {
+        let mut b = doc();
+        b["alerts"] = json!([{"symbol": "BTC", "price": 90.0, "cond": "Cross", "active": true}]);
+        let (mut l, mut r) = (b.clone(), b.clone());
+        // 別々の端末で番号を付けても、同じ番号になる
+        for d in [&mut b, &mut l, &mut r] {
+            fill_ids(d);
+        }
+        assert_eq!(b, l);
+        l["drawings"]["BTC"][0]["pts"] = json!([[1, 101.0]]);
+        r["drawings"]["BTC"][0]["pts"] = json!([[1, 102.0]]);
+        // 片方でアラートの値段を変え、もう片方では鳴って止まった
+        l["alerts"][0]["price"] = json!(91.0);
+        r["alerts"][0]["active"] = json!(false);
+        let m = merge3(&b, &l, &r);
+        assert_eq!(m["drawings"]["BTC"].as_array().unwrap().len(), 1);
+        assert_eq!(m["drawings"]["BTC"][0]["pts"], json!([[1, 101.0]]));
+        assert_eq!((m["alerts"].as_array().unwrap().len(), &m["alerts"][0]["price"], &m["alerts"][0]["active"]), (1, &json!(91.0), &json!(false)));
+        // 中身の同じ線が2本あっても、番号は別
+        let mut two = json!({"drawings": {"X": [{"kind": "HLine", "pts": [[1, 1.0]]}, {"kind": "HLine", "pts": [[1, 1.0]]}]}});
+        fill_ids(&mut two);
+        assert_ne!(two["drawings"]["X"][0]["id"], two["drawings"]["X"][1]["id"]);
     }
 
     #[test]

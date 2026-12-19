@@ -44,6 +44,11 @@ pub fn rand_u64() -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// 描画とアラートの番号。JSON にしてもずれないよう 2^53 より小さくする
+pub fn rand_id() -> u64 {
+    (rand_u64() >> 11).max(1)
+}
+
 /// ブラウザ版: Firebase で配っているとき、Yahoo の中継がログインを確かめられるよう、
 /// ログインの印を `__session` クッキーに置く(Firebase Hosting が関数に渡すのはこの名前だけ)
 pub fn set_session_cookie(token: &str) {

@@ -14,7 +14,8 @@ egui = "0.38"
 ehttp = "0.8"
 ewebsock = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: 描画の値段が、保存や同期のたびに最後の桁だけ変わるのを防ぐ
+serde_json = { version = "1", features = ["float_roundtrip"] }
 log = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
 miniz_oxide = "0.8"

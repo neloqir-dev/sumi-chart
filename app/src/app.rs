@@ -77,10 +77,17 @@ struct Saved {
     hide_draw: bool,
     hide_legend: bool,
     alert_webhook: String,
+    /// sync_base がどの Firebase アカウントのものか。ログインし直しても同じ人なら、前の続きから同期する
+    sync_uid: String,
+    /// 初めての同期・手動の受け取りで置きかわる前の、この端末の中身(1回分だけ)
+    sync_backup: String,
 }
 
+/// 指標の設定で、別ウィンドウの画面を指すときに足す番号
+const POP: usize = 1000;
+
 /// 端末ごとに持つ項目。同期では送らないし、受け取っても上書きしない
-const LOCAL_KEYS: [&str; 17] = ["pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
+const LOCAL_KEYS: [&str; 19] = ["sync_uid", "sync_backup", "pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
 
 /// 新しい番号。ほかの端末と同期しても重ならないよう、時刻と乱数から作る
 fn fresh_uid(next: &mut u64) -> u64 {
@@ -88,6 +95,18 @@ fn fresh_uid(next: &mut u64) -> u64 {
     let t = (crate::now_ms().max(0) as u64) * 1000 + crate::rand_u64() % 1000;
     *next = (*next + 1).max(t);
     *next
+}
+
+/// 番号の無い描画・アラート(以前の版のもの)に番号を付ける
+fn fill_ids(s: &mut Saved) {
+    if s.drawings.values().flatten().all(|d| d.id > 0) && s.alerts.iter().all(|a| a.id > 0) {
+        return;
+    }
+    let mut v = json!({ "drawings": s.drawings, "alerts": s.alerts });
+    crate::merge::fill_ids(&mut v);
+    if let (Ok(d), Ok(a)) = (serde_json::from_value(v["drawings"].take()), serde_json::from_value(v["alerts"].take())) {
+        (s.drawings, s.alerts) = (d, a);
+    }
 }
 
 /// 同期の知らせに付ける今の時刻
@@ -152,6 +171,8 @@ impl Default for Saved {
             hide_draw: false,
             hide_legend: false,
             alert_webhook: String::new(),
+            sync_uid: String::new(),
+            sync_backup: String::new(),
             drawings: HashMap::new(),
             pops: Vec::new(),
             alerts: Vec::new(),
@@ -172,9 +193,10 @@ impl Default for Saved {
     }
 }
 
-/// バーリプレイ: cut より後の足を隠し、1本ずつ進める
+/// バーリプレイ: end より後に起きたことを隠し、1本ずつ進める
 struct Replay {
-    cut: i64,
+    /// 最後に見えている足が閉じた時刻。どの画面・どの時間足でも、この時刻までに起きたことだけを見せる
+    end: i64,
     playing: bool,
     /// 1秒あたりに進める本数
     speed: f32,
@@ -208,6 +230,7 @@ pub struct App {
     theme_applied: Option<u64>,
     net: Net,
     settings_tab: u8,
+    hook_status: String,
     sync_status: String,
     sync_busy: bool,
     sync_manual: bool,
@@ -220,6 +243,9 @@ pub struct App {
     fb_password: String,
     auth_busy: bool,
     auth_status: String,
+    /// トークンを取り直せなかった回数と、次に試す時刻
+    auth_fails: u32,
+    auth_next: f64,
     show_ai: bool,
     ai_input: String,
     /// APIに送る会話そのもの
@@ -321,6 +347,10 @@ impl App {
             s.panes = Saved::default().panes;
         }
         s.layout = s.layout.min(LAYOUTS.len() - 1);
+        if s.sync_uid.is_empty() && s.sync_backend == 1 {
+            s.sync_uid = s.fb_session.as_ref().map(|x| x.uid.clone()).unwrap_or_default();
+        }
+        fill_ids(&mut s);
         // 以前の版の「1つだけのリスト」を引き継ぐ
         if !s.watch.is_empty() {
             let old = std::mem::take(&mut s.watch);
@@ -352,6 +382,7 @@ impl App {
             hub: Hub::new(cc.egui_ctx.clone()),
             net: Net::new(cc.egui_ctx.clone()),
             settings_tab: 0,
+            hook_status: String::new(),
             sync_status: String::new(),
             sync_busy: false,
             sync_manual: false,
@@ -363,6 +394,8 @@ impl App {
             fb_password: String::new(),
             auth_busy: false,
             auth_status: String::new(),
+            auth_fails: 0,
+            auth_next: 0.0,
             show_ai: false,
             ai_input: String::new(),
             ai_msgs: Vec::new(),
@@ -785,6 +818,21 @@ impl App {
             for k in LOCAL_KEYS {
                 o.remove(k);
             }
+            // 描画を全部消した銘柄の、空の入れ物は送らない
+            if let Some(d) = o.get_mut("drawings").and_then(|d| d.as_object_mut()) {
+                d.retain(|_, v| v.as_array().is_some_and(|a| !a.is_empty()));
+            }
+        }
+        v
+    }
+
+    /// まっさらな端末の中身。初めての同期で「この端末で足したもの」を見分ける土台にする
+    fn default_doc() -> Value {
+        let mut v = serde_json::to_value(Saved::default()).unwrap_or(Value::Null);
+        if let Some(o) = v.as_object_mut() {
+            for k in LOCAL_KEYS {
+                o.remove(k);
+            }
         }
         v
     }
@@ -802,13 +850,29 @@ impl App {
             Ok(mut ns) if !ns.panes.is_empty() && !ns.lists.is_empty() => {
                 ns.layout = ns.layout.min(LAYOUTS.len() - 1);
                 ns.next_uid = ns.next_uid.max(self.s.next_uid);
-                self.panes = ns.panes.iter().cloned().map(Pane::new).collect();
+                fill_ids(&mut ns);
+                self.snap_commit();
+                let before = std::mem::take(&mut self.snap_cur);
+                // 選んでいる描画は、番号で探し直す
+                let sel = self.selected.take().and_then(|(sym, k)| self.s.drawings.get(&sym).and_then(|l| l.get(k)).map(|d| (sym, d.id)));
+                self.selected = sel.and_then(|(sym, id)| ns.drawings.get(&sym).and_then(|l| l.iter().position(|d| d.id == id)).map(|k| (sym, k)));
+                // 同じ銘柄・同じ時間足の画面は、見ている場所と拡大をそのまま残す
+                let mut old: Vec<Option<Pane>> = std::mem::take(&mut self.panes).into_iter().map(Some).collect();
+                self.panes = ns.panes.iter().cloned().enumerate().map(|(i, cfg)| {
+                    match old.get_mut(i).and_then(|o| if o.as_ref().is_some_and(|p| p.cfg.symbol == cfg.symbol && p.cfg.tf == cfg.tf) { o.take() } else { None }) {
+                        Some(mut p) => {
+                            p.cfg = cfg;
+                            p
+                        }
+                        None => Pane::new(cfg),
+                    }
+                }).collect();
                 self.s = ns;
                 self.set_layout(self.s.layout);
-                self.selected = None;
-                self.pending.clear();
-                self.ind_settings = None;
                 self.theme_applied = None;
+                // ほかの端末の変更は「元に戻す」の対象にしない。控えの方へ同じ変更を足しておく
+                self.snap_cur = self.snapshot();
+                self.rebase_history(&before);
                 true
             }
             _ => false,
@@ -826,11 +890,17 @@ impl App {
         }
     }
 
+    /// この端末の中身を控えてから、置きかえる(設定の「受け取る前に戻す」で戻せる)
+    fn keep_backup(&mut self) {
+        self.s.sync_backup = self.shared_doc().to_string();
+    }
+
     /// 同期先やアカウントが変わった: 前の同期の記録を捨てて、相手の中身から始める
     fn sync_reset(&mut self) {
         self.s.sync_token.clear();
         self.s.sync_base.clear();
         self.s.sync_hash = 0;
+        self.s.sync_uid = self.s.fb_session.as_ref().filter(|_| self.s.sync_backend == 1).map(|x| x.uid.clone()).unwrap_or_default();
         self.sync_pulled = false;
         self.sync_busy = false;
         self.sync_pending = None;
@@ -869,8 +939,11 @@ impl App {
     /// 受け取った中身を、この端末の変更とマージする
     fn on_pulled(&mut self, token: String, remote: Value, manual: bool) {
         let when = t("受け取りました", "Pulled");
-        if manual || self.s.sync_base.is_empty() {
-            // 手動で受け取る、またはこの端末で初めて同期する: 相手の中身にそろえる
+        let mut remote = remote;
+        crate::merge::fill_ids(&mut remote);
+        if manual {
+            // 手動で受け取る: 相手の中身にそろえる
+            self.keep_backup();
             if self.apply_shared(remote.clone()) {
                 self.set_synced(token, &remote);
                 self.sync_status = format!("{when} {}", now_label(self.s.tz_min));
@@ -888,9 +961,21 @@ impl App {
             }
             return;
         }
-        let base: Value = serde_json::from_str(&self.s.sync_base).unwrap_or(Value::Null);
+        let first = self.s.sync_base.is_empty();
         let local = self.shared_doc();
-        let merged = crate::merge::merge3(&base, &local, &remote);
+        let merged = if first {
+            // この端末で初めて同期する: 設定は相手に合わせ、この端末で足した線・銘柄・スクリプトなどは残す
+            let base = Self::default_doc();
+            if local != base && local != remote {
+                self.keep_backup();
+                self.toast(t("初めての同期: この端末で足したものも残してまとめました。前の状態には、設定の「同期」から戻せます", "First sync: kept what you added here and merged it. Settings → Sync can restore the previous state"));
+            }
+            crate::merge::merge3(&base, &remote, &local)
+        } else {
+            let mut base: Value = serde_json::from_str(&self.s.sync_base).unwrap_or(Value::Null);
+            crate::merge::fill_ids(&mut base);
+            crate::merge::merge3(&base, &local, &remote)
+        };
         if merged != local && !self.apply_shared(merged.clone()) {
             self.sync_status = t("同期先のデータを読めませんでした", "Could not read the synced data").into();
             return;
@@ -910,24 +995,37 @@ impl App {
         }
     }
 
-    fn on_auth(&mut self, res: Result<crate::cloud::Session, String>) {
+    /// ログインが切れた。同期の続き(土台)は残しておき、同じ人がログインし直したら続きから始める
+    fn auth_lost(&mut self, why: String) {
+        self.auth_busy = false;
+        self.s.fb_session = None;
+        crate::set_session_cookie("");
+        self.auth_status = why.clone();
+        self.toast(why);
+    }
+
+    fn on_auth(&mut self, res: Result<crate::cloud::Session, String>, now: f64) {
         self.auth_busy = false;
         match res {
             Ok(sess) => {
-                let changed = self.s.fb_session.as_ref().map(|o| o.uid.as_str()) != Some(sess.uid.as_str());
+                let changed = self.s.sync_uid != sess.uid;
                 crate::set_session_cookie(&sess.id_token);
+                self.s.sync_uid = sess.uid.clone();
                 self.s.fb_session = Some(sess);
                 self.auth_status.clear();
+                (self.auth_fails, self.auth_next) = (0, 0.0);
                 if changed {
                     self.sync_reset();
                 }
+                self.sync_pulled = false;
+                self.sync_next = 0.0;
+                // ログインの印がないと取れなかった値段を、取り直す
+                self.hub.retry_failed();
             }
             Err(e) => {
-                // ログインし直してもらう
-                if self.s.fb_session.is_some() && (e.contains("ログイン") || e.contains("TOKEN") || e.contains("REFRESH")) {
-                    self.s.fb_session = None;
-                    crate::set_session_cookie("");
-                }
+                // 通信の失敗など: 間を空けて試し直す
+                self.auth_fails += 1;
+                self.auth_next = now + data::backoff(self.auth_fails);
                 self.auth_status = e;
             }
         }
@@ -956,7 +1054,7 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            if e.contains("ログインが切れ") {
+                            if e == t("ログインが切れました", "Signed out") {
                                 if let Some(sess) = self.s.fb_session.as_mut() {
                                     sess.exp_ms = 0; // 次の見回りでトークンを取り直す
                                 }
@@ -985,7 +1083,7 @@ impl App {
                             self.sync_pull(false);
                         }
                         Err(net::PushErr::Other(e)) => {
-                            if e.contains("ログインが切れ") {
+                            if e == t("ログインが切れました", "Signed out") {
                                 if let Some(sess) = self.s.fb_session.as_mut() {
                                     sess.exp_ms = 0;
                                 }
@@ -995,7 +1093,15 @@ impl App {
                         }
                     }
                 }
-                NetMsg::Auth(res) => self.on_auth(res),
+                NetMsg::Auth(res) => self.on_auth(res, now),
+                NetMsg::AuthLost(e) => self.auth_lost(e),
+                NetMsg::Hook(res) => match res {
+                    Ok(()) => self.hook_status = format!("{} {}", t("送りました", "Sent"), now_label(self.s.tz_min)),
+                    Err(e) => {
+                        self.hook_status = format!("{}: {e}", t("送れませんでした", "Failed"));
+                        self.toast(format!("{}: {e}", t("アラートの通知先に送れませんでした", "Could not reach the alert webhook")));
+                    }
+                },
                 NetMsg::FbConfig(cfg) => {
                     // Firebase で配っているブラウザ版: 設定がまだ無ければ、置かれていた設定で Firebase に同期する
                     if let Some(cfg) = cfg {
@@ -1049,7 +1155,7 @@ impl App {
             }
         }
         // Firebase: トークンが切れる5分前に取り直す
-        if self.s.sync_backend == 1 && !self.auth_busy {
+        if self.s.sync_backend == 1 && !self.auth_busy && now >= self.auth_next {
             if let Some(sess) = &self.s.fb_session {
                 if sess.exp_ms - crate::now_ms() < 5 * 60_000 && self.s.fb.ready() {
                     self.auth_busy = true;
@@ -1093,7 +1199,10 @@ impl App {
             }).collect();
             ind_lines.push_str(&format!("- {}: {}\n", c.name, vals.join("  ")));
         }
-        let bars = self.hub.feeds.get(&key).map(|f| &f.bars[..]).unwrap_or(&[]);
+        let all = self.hub.feeds.get(&key).map(|f| &f.bars[..]).unwrap_or(&[]);
+        // リプレイ中は、見えている所までだけを渡す
+        let cut = self.replay.as_ref().map(|r| crate::chart::replay_bars(all, key.1, r.end, &key.0, &self.hub.feeds));
+        let bars = cut.as_deref().unwrap_or(all);
         out.push_str(&format!("bars: last {} of {} loaded (oldest first)\ntime,open,high,low,close,volume\n", bars.len().min(120), bars.len()));
         for b in &bars[bars.len().saturating_sub(120)..] {
             out.push_str(&format!("{},{},{},{},{},{}\n", sumi_core::timefmt::fmt_full(b.t, tz), b.o, b.h, b.l, b.c, b.v));
@@ -1107,7 +1216,7 @@ impl App {
 
     fn ai_system(&self) -> String {
         format!(
-            "You are the assistant built into Sumi Chart, a charting app for crypto, FX and stocks. The user is looking at a price chart and may attach its recent bars and indicator readings inside <chart_data> tags. Help them read it: describe the trend, notable levels, and what the indicators show, and explain concepts when asked. Ground every statement about the chart in the attached data, and say so plainly when the data is not enough to tell. You are not a financial adviser, so do not tell the user to buy, sell or size a position; describe scenarios and what would confirm or invalidate each instead. Reply in {lang}. Keep answers compact and use plain text without markdown tables, because the app shows your reply as plain text.\n\nWhen the user asks for a custom indicator, write it in Sumi Script (a subset of Pine Script) in one fenced code block so the app can save it. Supported: indicator(name, overlay=true|false); input.int / input.float / input.bool(default, title); the series open, high, low, close, volume, hl2, hlc3, ohlc4; history access like close[1]; var and := for state; if / else and for loops with indentation; the ternary operator; tuple assignment; ta.sma ema rma wma vwma hma stdev variance highest lowest sum change mom roc rsi atr tr macd bb stoch cci mfi obv vwap linreg supertrend dmi crossover crossunder cross barssince valuewhen rising falling; math.abs max min pow sqrt log exp round floor ceil; nz, na; plot(series, title, color=, linewidth=), hline(level), fill(plot1, plot2, color=), bgcolor(color), plotshape(condition, title, location=location.abovebar|location.belowbar, color=); color.red and similar, color.new(color, transparency). For a trading rule to backtest, start with strategy(name, overlay=true, initial_capital=, default_qty_type=strategy.percent_of_equity|strategy.fixed|strategy.cash, default_qty_value=, commission_value=percent) instead of indicator(), and use strategy.entry(id, strategy.long|strategy.short), strategy.close(id), strategy.close_all(), strategy.exit(id, from_entry, limit=, stop=), strategy.position_size, strategy.position_avg_price; market orders fill at the next bar's open and there is no pyramiding. Not supported: limit or stop entries, request.security, arrays, labels, tables.\n\nExample:\n{example}",
+            "You are the assistant built into Sumi Chart, a charting app for crypto, FX and stocks. The user is looking at a price chart and may attach its recent bars and indicator readings inside <chart_data> tags. Help them read it: describe the trend, notable levels, and what the indicators show, and explain concepts when asked. Ground every statement about the chart in the attached data, and say so plainly when the data is not enough to tell. You are not a financial adviser, so do not tell the user to buy, sell or size a position; describe scenarios and what would confirm or invalidate each instead. Reply in {lang}. Keep answers compact and use plain text without markdown tables, because the app shows your reply as plain text.\n\nWhen the user asks for a custom indicator, write it in Sumi Script (a subset of Pine Script) in one fenced code block so the app can save it. Supported: indicator(name, overlay=true|false); input.int / input.float / input.bool(default, title); the series open, high, low, close, volume, hl2, hlc3, ohlc4; history access like close[1]; var and := for state; if / else and for loops with indentation; the ternary operator; tuple assignment; ta.sma ema rma wma vwma hma stdev variance highest lowest sum change mom roc rsi atr tr macd bb stoch cci mfi obv vwap linreg supertrend dmi crossover crossunder cross barssince valuewhen rising falling; math.abs max min pow sqrt log exp round floor ceil; nz, na; plot(series, title, color=, linewidth=), hline(level), fill(plot1, plot2, color=), bgcolor(color), plotshape(condition, title, location=location.abovebar|location.belowbar, color=); color.red and similar, color.new(color, transparency). For a trading rule to backtest, start with strategy(name, overlay=true, initial_capital=, default_qty_type=strategy.percent_of_equity|strategy.fixed|strategy.cash, default_qty_value=, commission_value=percent) instead of indicator(), and use strategy.entry(id, strategy.long|strategy.short, limit=, stop=), strategy.close(id), strategy.close_all(), strategy.exit(id, from_entry, limit=, stop=), strategy.position_size, strategy.position_avg_price; market orders fill at the next bar's open and there is no pyramiding. Not supported: trailing stops, slippage, qty on close/exit, request.security, arrays, labels, tables.\n\nExample:\n{example}",
             lang = t("Japanese", "English"),
             example = EXAMPLES[3].1,
         )
@@ -1162,7 +1271,7 @@ impl App {
         let Some(bars) = self.hub.feeds.get(&key).map(|f| &f.bars).filter(|b| !b.is_empty()) else { return };
         let mut out = String::from("time,open,high,low,close,volume\n");
         for b in bars.iter() {
-            out.push_str(&format!("{},{},{},{},{},{}\n", sumi_core::timefmt::fmt_full(b.t, tz), b.o, b.h, b.l, b.c, b.v));
+            out.push_str(&format!("{},{},{},{},{},{}\n", sumi_core::timefmt::fmt_iso(b.t, tz), b.o, b.h, b.l, b.c, b.v));
         }
         let n = bars.len();
         #[cfg(target_arch = "wasm32")]
@@ -1186,11 +1295,19 @@ impl App {
     // ───────────── 元に戻す ─────────────
     fn snapshot(&self) -> String {
         let cfgs: Vec<&PaneCfg> = self.panes.iter().map(|p| &p.cfg).collect();
-        serde_json::to_string(&(&self.s.drawings, cfgs, &self.s.global_inds, self.s.layout)).unwrap_or_default()
+        let drawings: std::collections::BTreeMap<&String, &Vec<Drawing>> = self.s.drawings.iter().filter(|(_, v)| !v.is_empty()).collect();
+        json!({ "drawings": drawings, "panes": cfgs, "global_inds": self.s.global_inds, "layout": self.s.layout }).to_string()
     }
 
     fn restore(&mut self, snap: &str) {
-        let Ok((dr, cfgs, gl, layout)) = serde_json::from_str::<(HashMap<String, Vec<Drawing>>, Vec<PaneCfg>, Vec<IndCfg>, usize)>(snap) else { return };
+        #[derive(Deserialize)]
+        struct Snap {
+            drawings: HashMap<String, Vec<Drawing>>,
+            panes: Vec<PaneCfg>,
+            global_inds: Vec<IndCfg>,
+            layout: usize,
+        }
+        let Ok(Snap { drawings: dr, panes: cfgs, global_inds: gl, layout }) = serde_json::from_str(snap) else { return };
         self.s.drawings = dr;
         self.s.global_inds = gl;
         if cfgs.len() == self.panes.len() {
@@ -1207,6 +1324,19 @@ impl App {
         self.selected = None;
         self.pending.clear();
         self.ind_settings = None;
+    }
+
+    /// ほかの端末の変更を受け取ったとき、控えの方にも同じ変更を足す。
+    /// 足さないと、あとで「元に戻す」を押したときに、ほかの端末の変更まで消える
+    fn rebase_history(&mut self, before: &str) {
+        let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+        let (b, n) = (parse(before), parse(&self.snap_cur));
+        if b == n || b.is_null() {
+            return;
+        }
+        for s in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            *s = crate::merge::merge3(&b, &parse(s), &n).to_string();
+        }
     }
 
     /// 変わっていたら控えを1つ積む
@@ -1240,6 +1370,11 @@ impl App {
             self.snap_next = now + 0.3;
             self.snap_commit();
         }
+        self.undo_keys(ctx);
+    }
+
+    /// ⌘/Ctrl+Z など。別ウィンドウの中でも効くよう、窓ごとに呼ぶ
+    fn undo_keys(&mut self, ctx: &egui::Context) {
         if !ctx.egui_wants_keyboard_input() {
             let (z, y, shift) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::Z), i.modifiers.command && i.key_pressed(egui::Key::Y), i.modifiers.shift));
             if z || y {
@@ -1285,14 +1420,15 @@ impl App {
             let hit = match a.cond {
                 AlertCond::Above => price >= a.price,
                 AlertCond::Below => price <= a.price,
-                AlertCond::Cross => a.last.is_some_and(|l| (l - a.price) * (price - a.price) <= 0.0 && l != price),
+                AlertCond::Cross => crossed(a.last, price, a.price),
             };
             a.last = Some(price);
             if hit {
                 a.active = false;
                 a.fired_at = Some(now_ms);
                 if self.s.alert_webhook.trim().starts_with("http") {
-                    self.net.hook(&self.s.alert_webhook, json!({ "symbol": data::display(&a.symbol), "alert_price": a.price, "price": price, "time": now_ms, "text": format!("{} alert {} (now {})", data::display(&a.symbol), fmt_price(a.price), fmt_price(price)) }));
+                    let text = format!("{} {} {} ({} {})", data::display(&a.symbol), t("アラート", "alert"), fmt_price(a.price), t("現在", "now"), fmt_price(price));
+                    self.net.hook(&self.s.alert_webhook, &text, json!({ "symbol": data::display(&a.symbol), "alert_price": a.price, "price": price, "time": now_ms }));
                 }
                 fired.push(format!("{}  {} {}  ({} {})", data::display(&a.symbol), t("アラート", "alert"), fmt_price(a.price), t("現在", "now"), fmt_price(price)));
             }
@@ -1409,8 +1545,8 @@ impl App {
                     let p = self.active();
                     let key = (p.cfg.symbol.clone(), p.cfg.tf);
                     if let Some(bars) = self.hub.feeds.get(&key).map(|f| &f.bars).filter(|b| b.len() > 2) {
-                        let cut = bars[bars.len().saturating_sub(101).max(1)].t;
-                        self.replay = Some(Replay { cut, playing: false, speed: 2.0, next: 0.0 });
+                        let end = key.1.end(bars[bars.len().saturating_sub(101).max(1)].t);
+                        self.replay = Some(Replay { end, playing: false, speed: 2.0, next: 0.0 });
                     }
                 }
             }
@@ -1979,7 +2115,7 @@ impl App {
                 if ui.small_button(t("＋ 現在値で追加", "+ at last price")).clicked() {
                     let key = (cur.clone(), self.active().cfg.tf);
                     if let Some(b) = self.hub.feeds.get(&key).and_then(|f| f.bars.last()) {
-                        self.s.alerts.push(Alert { symbol: cur.clone(), price: b.c, cond: AlertCond::Cross, active: false, fired_at: None, last: None });
+                        self.s.alerts.push(Alert { symbol: cur.clone(), price: b.c, cond: AlertCond::Cross, active: true, fired_at: None, last: None, id: crate::rand_id() });
                     }
                 }
             });
@@ -2009,13 +2145,27 @@ impl App {
                             AlertCond::Below => AlertCond::Cross,
                             AlertCond::Cross => AlertCond::Above,
                         };
+                        a.last = None;
                     }
                     let speed = a.price.abs() * 0.0005;
-                    ui.add(egui::DragValue::new(&mut a.price).speed(speed).max_decimals(8));
+                    if ui.add(egui::DragValue::new(&mut a.price).speed(speed).max_decimals(8)).changed() {
+                        // 線を動かしただけで「通りぬけた」と数えない
+                        a.last = None;
+                    }
                     if ui.small_button("×").clicked() {
                         del = Some(k);
                     }
                 });
+                if a.active {
+                    // 値段が届いていないアラートは鳴らないので、そう書いておく
+                    let bad = self.hub.feeds.iter().filter(|((s, _), _)| *s == a.symbol).map(|(_, f)| match (&f.status, &f.stale) {
+                        (data::Status::Error(e), _) | (_, Some(e)) => Some(e.clone()),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    if let Some(Some(e)) = bad.iter().find(|_| bad.iter().all(|b| b.is_some())) {
+                        ui.label(egui::RichText::new(format!("   {}: {e}", t("値段が届いていません", "no prices"))).color(th.up).size(11.0));
+                    }
+                }
                 if let Some(ft) = a.fired_at {
                     ui.label(egui::RichText::new(format!("   {} {}", t("通知済み", "fired"), sumi_core::timefmt::fmt_full(ft, tz))).color(th.accent).size(11.0));
                 }
@@ -2151,7 +2301,9 @@ impl App {
                 multi: false,
                 draw_color: self.s.draw_color,
                 global: &mut self.s.global_inds,
-                replay_cut: None,
+                replay_end: self.replay.as_ref().map(|r| r.end),
+                pop: true,
+                can_replay: !self.solo,
                 keep_tool: self.s.keep_tool,
                 lock: self.s.lock_draw,
                 hide_draw: self.s.hide_draw,
@@ -2168,6 +2320,16 @@ impl App {
         if out.retry {
             self.hub.retry(&key);
         }
+        if let Some(uid) = out.settings {
+            self.ind_settings = Some((POP + k, uid));
+        }
+        if let Some(cut) = out.replay_from {
+            self.replay = Some(Replay { end: key.1.end(cut), playing: false, speed: 2.0, next: 0.0 });
+        }
+        if self.ind_settings.is_some_and(|(i, _)| i == POP + k) {
+            self.ind_settings_window(ui.ctx(), th);
+        }
+        self.undo_keys(ui.ctx());
         close
     }
 
@@ -2223,7 +2385,9 @@ impl App {
                 multi,
                 draw_color: self.s.draw_color,
                 global: &mut self.s.global_inds,
-                replay_cut: self.replay.as_ref().map(|r| r.cut),
+                replay_end: self.replay.as_ref().map(|r| r.end),
+                pop: false,
+                can_replay: true,
                 keep_tool: self.s.keep_tool,
                 lock: self.s.lock_draw,
                 hide_draw: self.s.hide_draw,
@@ -2248,7 +2412,7 @@ impl App {
                 self.ind_settings = Some((i, uid));
             }
             if let Some(cut) = out.replay_from {
-                self.replay = Some(Replay { cut, playing: false, speed: 2.0, next: 0.0 });
+                self.replay = Some(Replay { end: key.1.end(cut), playing: false, speed: 2.0, next: 0.0 });
             }
             if out.pop_out {
                 pop = Some(i);
@@ -2358,94 +2522,26 @@ impl App {
         }
     }
 
-    // ───────────── 窓 ─────────────
-    fn windows(&mut self, ctx: &egui::Context, th: &Theme) {
-        // 指標を追加
-        let mut open = self.show_inds;
-        let mut add: Option<IndKind> = None;
-        egui::Window::new(t("指標を追加", "Add indicator")).open(&mut open).default_pos([64.0, 56.0]).default_width(330.0).default_height(460.0).show(ctx, |ui| {
-            if self.panes.len() > 1 {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(t("追加先", "Add to")).color(th.dim).size(11.5));
-                    ui.selectable_value(&mut self.s.add_global, false, t("この画面だけ", "This chart"));
-                    ui.selectable_value(&mut self.s.add_global, true, t("すべての画面(共通)", "All charts"));
-                });
-            }
-            egui::CollapsingHeader::new(format!("{} ({})", t("テンプレート", "Templates"), self.s.templates.len())).id_salt("tpl").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.tpl_name).desired_width(150.0).hint_text(t("名前", "Name")));
-                    if ui.button(t("今の指標を保存", "Save current set")).clicked() {
-                        let name = if self.tpl_name.trim().is_empty() { format!("{} {}", t("テンプレート", "Template"), self.s.templates.len() + 1) } else { self.tpl_name.trim().to_string() };
-                        let k = self.s.active.min(self.panes.len() - 1);
-                        let inds = self.s.global_inds.iter().chain(self.panes[k].cfg.inds.iter()).cloned().collect();
-                        self.s.templates.retain(|x| x.name != name);
-                        self.s.templates.push(IndTemplate { name, inds });
-                        self.tpl_name.clear();
-                    }
-                });
-                let (mut apply, mut del) = (None, None);
-                for (k, tp) in self.s.templates.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("×").clicked() {
-                            del = Some(k);
-                        }
-                        if ui.button(format!("{}  ({})", tp.name, tp.inds.len())).on_hover_text(t("この画面の指標を、このテンプレートに置き換えます", "Replace this chart's indicators with this template")).clicked() {
-                            apply = Some(k);
-                        }
-                    });
-                }
-                if let Some(k) = apply {
-                    let mut inds = self.s.templates[k].inds.clone();
-                    for i in &mut inds {
-                        i.uid = fresh_uid(&mut self.s.next_uid);
-                    }
-                    let a = self.s.active.min(self.panes.len() - 1);
-                    self.panes[a].cfg.inds = inds;
-                }
-                if let Some(k) = del {
-                    self.s.templates.remove(k);
-                }
-            });
-            ui.add(egui::TextEdit::singleline(&mut self.ind_filter).desired_width(f32::INFINITY).hint_text(t("名前で絞り込み(例: RSI、移動平均)", "Filter by name")));
-            let f = self.ind_filter.to_lowercase();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let head = |ui: &mut Ui, s: &str| {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(s).color(th.dim).size(11.5));
-                };
-                head(ui, t("自作スクリプト", "Your scripts"));
-                for s in self.s.scripts.iter().filter(|s| f.is_empty() || s.name.to_lowercase().contains(&f)) {
-                    if ui.selectable_label(false, &s.name).clicked() {
-                        add = Some(IndKind::Script(s.name.clone()));
-                    }
-                }
-                for overlay in [true, false] {
-                    head(ui, if overlay { t("価格に重ねる", "Overlays") } else { t("別枠に表示", "Oscillators & volume") });
-                    for d in indicators::ALL.iter().filter(|d| d.overlay == overlay && (f.is_empty() || d.name.to_lowercase().contains(&f) || d.jp.contains(&f) || d.id.contains(&f))) {
-                        let label = if crate::is_ja() { format!("{}   {}", d.name, d.jp) } else { d.name.to_string() };
-                        if ui.selectable_label(false, label).clicked() {
-                            add = Some(IndKind::Builtin(d.id.into()));
-                        }
-                    }
-                }
-            });
-        });
-        self.show_inds = open;
-        if let Some(k) = add {
-            self.add_ind(k);
-        }
-
+    /// 指標の設定の窓。別ウィンドウのチャートの分は、その窓の中に出す
+    fn ind_settings_window(&mut self, ctx: &egui::Context, th: &Theme) {
         // 指標の設定
         if let Some((pi, uid)) = self.ind_settings {
             let mut open = true;
             let mut remove = false;
             let mut flip_scope = false;
             let mut copy_all = false;
-            let pi = pi.min(self.panes.len() - 1);
-            let multi = self.panes.len() > 1;
+            let in_pop = pi >= POP;
+            if in_pop && pi - POP >= self.pops.len() {
+                self.ind_settings = None;
+                return;
+            }
+            let pi = if in_pop { pi - POP } else { pi.min(self.panes.len() - 1) };
+            // 別ウィンドウの画面は1つだけなので、ほかの画面へ写す項目は出さない
+            let multi = self.panes.len() > 1 && !in_pop;
+            let pane_tf = if in_pop { self.pops[pi].1.cfg.tf } else { self.panes[pi].cfg.tf };
             let is_global = self.s.global_inds.iter().any(|i| i.uid == uid);
-            let (title, inputs, plots) = self.panes[pi].cache.get(&uid).map(|c| (c.name.clone(), c.inputs.clone(), c.out.plots.iter().map(|p| (p.name.clone(), p.color)).collect::<Vec<_>>())).unwrap_or_default();
-            let list = if is_global { &mut self.s.global_inds } else { &mut self.panes[pi].cfg.inds };
+            let (title, inputs, plots) = (if in_pop { &self.pops[pi].1 } else { &self.panes[pi] }).cache.get(&uid).map(|c| (c.name.clone(), c.inputs.clone(), c.out.plots.iter().map(|p| (p.name.clone(), p.color)).collect::<Vec<_>>())).unwrap_or_default();
+            let list = if is_global { &mut self.s.global_inds } else if in_pop { &mut self.pops[pi].1.cfg.inds } else { &mut self.panes[pi].cfg.inds };
             let idx = list.iter().position(|i| i.uid == uid);
             if let Some(idx) = idx {
                 let ind = &mut list[idx];
@@ -2502,6 +2598,21 @@ impl App {
                             }
                         }
                     });
+                    // 上位の足
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(t("計算に使う足", "Timeframe"));
+                        let same = t("画面と同じ", "Same as chart");
+                        egui::ComboBox::from_id_salt("indtf").selected_text(ind.tf.map(|t| t.label()).unwrap_or(same)).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut ind.tf, None, same);
+                            for tf in Tf::ALL.into_iter().filter(|t| t.ms() > pane_tf.ms()) {
+                                ui.selectable_value(&mut ind.tf, Some(tf), tf.label());
+                            }
+                        });
+                    });
+                    if ind.tf.is_some() {
+                        ui.label(egui::RichText::new(if ind.tf.is_some_and(|t| t.ms() <= pane_tf.ms()) { t("画面の足の方が長いので、今は画面の足で計算しています", "The chart's timeframe is longer, so the chart's is used") } else { t("上位の足が閉じたところで、新しい値に変わります", "The value changes when the higher bar closes") }).color(th.dim).size(11.0));
+                    }
                     // 色と太さ
                     if !plots.is_empty() {
                         ui.add_space(6.0);
@@ -2579,6 +2690,88 @@ impl App {
             if !open {
                 self.ind_settings = None;
             }
+        }
+    }
+
+    // ───────────── 窓 ─────────────
+    fn windows(&mut self, ctx: &egui::Context, th: &Theme) {
+        // 指標を追加
+        let mut open = self.show_inds;
+        let mut add: Option<IndKind> = None;
+        egui::Window::new(t("指標を追加", "Add indicator")).open(&mut open).default_pos([64.0, 56.0]).default_width(330.0).default_height(460.0).show(ctx, |ui| {
+            if self.panes.len() > 1 {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("追加先", "Add to")).color(th.dim).size(11.5));
+                    ui.selectable_value(&mut self.s.add_global, false, t("この画面だけ", "This chart"));
+                    ui.selectable_value(&mut self.s.add_global, true, t("すべての画面(共通)", "All charts"));
+                });
+            }
+            egui::CollapsingHeader::new(format!("{} ({})", t("テンプレート", "Templates"), self.s.templates.len())).id_salt("tpl").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.tpl_name).desired_width(150.0).hint_text(t("名前", "Name")));
+                    if ui.button(t("今の指標を保存", "Save current set")).clicked() {
+                        let name = if self.tpl_name.trim().is_empty() { format!("{} {}", t("テンプレート", "Template"), self.s.templates.len() + 1) } else { self.tpl_name.trim().to_string() };
+                        let k = self.s.active.min(self.panes.len() - 1);
+                        let inds = self.s.global_inds.iter().chain(self.panes[k].cfg.inds.iter()).cloned().collect();
+                        self.s.templates.retain(|x| x.name != name);
+                        self.s.templates.push(IndTemplate { name, inds });
+                        self.tpl_name.clear();
+                    }
+                });
+                let (mut apply, mut del) = (None, None);
+                for (k, tp) in self.s.templates.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").clicked() {
+                            del = Some(k);
+                        }
+                        if ui.button(format!("{}  ({})", tp.name, tp.inds.len())).on_hover_text(t("この画面の指標を、このテンプレートに置き換えます", "Replace this chart's indicators with this template")).clicked() {
+                            apply = Some(k);
+                        }
+                    });
+                }
+                if let Some(k) = apply {
+                    let mut inds = self.s.templates[k].inds.clone();
+                    for i in &mut inds {
+                        i.uid = fresh_uid(&mut self.s.next_uid);
+                    }
+                    let a = self.s.active.min(self.panes.len() - 1);
+                    self.panes[a].cfg.inds = inds;
+                }
+                if let Some(k) = del {
+                    self.s.templates.remove(k);
+                }
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.ind_filter).desired_width(f32::INFINITY).hint_text(t("名前で絞り込み(例: RSI、移動平均)", "Filter by name")));
+            let f = self.ind_filter.to_lowercase();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let head = |ui: &mut Ui, s: &str| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(s).color(th.dim).size(11.5));
+                };
+                head(ui, t("自作スクリプト", "Your scripts"));
+                for s in self.s.scripts.iter().filter(|s| f.is_empty() || s.name.to_lowercase().contains(&f)) {
+                    if ui.selectable_label(false, &s.name).clicked() {
+                        add = Some(IndKind::Script(s.name.clone()));
+                    }
+                }
+                for overlay in [true, false] {
+                    head(ui, if overlay { t("価格に重ねる", "Overlays") } else { t("別枠に表示", "Oscillators & volume") });
+                    for d in indicators::ALL.iter().filter(|d| d.overlay == overlay && (f.is_empty() || d.name.to_lowercase().contains(&f) || d.jp.contains(&f) || d.id.contains(&f))) {
+                        let label = if crate::is_ja() { format!("{}   {}", d.name, d.jp) } else { d.name.to_string() };
+                        if ui.selectable_label(false, label).clicked() {
+                            add = Some(IndKind::Builtin(d.id.into()));
+                        }
+                    }
+                }
+            });
+        });
+        self.show_inds = open;
+        if let Some(k) = add {
+            self.add_ind(k);
+        }
+
+        if self.ind_settings.is_some_and(|(i, _)| i < POP) {
+            self.ind_settings_window(ctx, th);
         }
 
         // スクリプト
@@ -2671,6 +2864,7 @@ impl App {
         let mut open = self.show_settings;
         let mut do_pull = false;
         let mut do_push = false;
+        let mut restore = false;
         egui::Window::new(t("設定", "Settings")).open(&mut open).collapsible(false).resizable(false).default_pos([300.0, 70.0]).default_width(430.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (k, name) in [t("表示", "Display"), t("同期", "Sync"), "AI", t("データ", "Data")].into_iter().enumerate() {
@@ -2742,6 +2936,17 @@ impl App {
                         ui.label(t("アラートの通知先", "Alert webhook"));
                         ui.add(egui::TextEdit::singleline(&mut self.s.alert_webhook).desired_width(240.0).hint_text(t("鳴ったら POST するURL(Discord や自作ボットなど)。空欄でなし", "URL to POST when an alert fires; empty = off"))).on_hover_text(t("アプリを開いている間だけ届きます。ブラウザ版は相手側の設定(CORS)によっては届きません。", "Only while the app is open. In the web build the target must allow cross-origin requests."));
                         ui.end_row();
+                        if self.s.alert_webhook.trim().starts_with("http") {
+                            ui.label("");
+                            ui.horizontal(|ui| {
+                                if ui.button(t("試しに送る", "Send a test")).clicked() {
+                                    self.hook_status = t("送っています…", "sending…").into();
+                                    self.net.hook(&self.s.alert_webhook, t("墨チャートからの試しの通知です", "Test message from Sumi Chart"), json!({ "test": true }));
+                                }
+                                ui.label(egui::RichText::new(&self.hook_status).color(th.dim).size(11.5));
+                            });
+                            ui.end_row();
+                        }
                         ui.label(t("株・FXの中継URL", "Stock/FX proxy URL"));
                         ui.add(egui::TextEdit::singleline(&mut self.s.yahoo_proxy).desired_width(240.0).hint_text(t("ブラウザ版のみ必要。空欄で直接接続", "Web build only; empty = direct")));
                         ui.end_row();
@@ -2799,7 +3004,6 @@ impl App {
                                         if ui.button(t("ログアウト", "Sign out")).clicked() {
                                             self.s.fb_session = None;
                                             crate::set_session_cookie("");
-                                            self.sync_reset();
                                             self.sync_status.clear();
                                         }
                                     });
@@ -2857,6 +3061,13 @@ impl App {
                             }
                         });
                         ui.end_row();
+                        if !self.s.sync_backup.is_empty() {
+                            ui.label("");
+                            if ui.button(t("受け取る前の状態に戻す", "Restore the state before syncing")).on_hover_text(t("初めての同期や「取り直す」の前に、この端末にあった中身に戻します", "Go back to what this device had before the first sync or a reload")).clicked() {
+                                restore = true;
+                            }
+                            ui.end_row();
+                        }
                     });
                     for msg in [&self.auth_status, &self.sync_status] {
                         if !msg.is_empty() {
@@ -2917,6 +3128,16 @@ impl App {
             }
         });
         self.show_settings = open;
+        if restore {
+            let now_doc = self.shared_doc().to_string();
+            if let Ok(doc) = serde_json::from_str::<Value>(&std::mem::take(&mut self.s.sync_backup)) {
+                if self.apply_shared(doc) {
+                    // もう一度押せば、戻す前に返れる
+                    self.s.sync_backup = now_doc;
+                    self.toast(t("受け取る前の状態に戻しました", "Restored"));
+                }
+            }
+        }
         if do_push {
             self.sync_push(true);
         }
@@ -3519,19 +3740,24 @@ impl App {
         let tz = self.s.tz_min;
         let p = self.active();
         let key = (p.cfg.symbol.clone(), p.cfg.tf);
-        let times: Vec<i64> = self.hub.feeds.get(&key).map(|f| f.bars.iter().map(|b| b.t).collect()).unwrap_or_default();
+        // それぞれの足が閉じた時刻
+        let times: Vec<i64> = self.hub.feeds.get(&key).map(|f| f.bars.iter().enumerate().map(|(i, b)| f.bars.get(i + 1).map(|n| n.t).unwrap_or(i64::MAX).min(key.1.end(b.t))).collect()).unwrap_or_default();
         let Some(rp) = &mut self.replay else { return };
         // いまの画面の足を1本ずつ進む・戻る
-        let step = |cut: i64, fwd: bool| -> i64 {
-            let k = times.partition_point(|t| *t <= cut);
-            if fwd { times.get(k).copied().unwrap_or(cut) } else if k >= 2 { times[k - 2] } else { cut }
+        let step = |end: i64, fwd: bool| -> i64 {
+            if fwd {
+                times.get(times.partition_point(|t| *t <= end)).copied().unwrap_or(end)
+            } else {
+                let k = times.partition_point(|t| *t < end);
+                if k >= 1 { times[k - 1] } else { end }
+            }
         };
-        let at_end = times.last().is_none_or(|l| rp.cut >= *l);
+        let at_end = times.last().is_none_or(|l| rp.end >= *l);
         if rp.playing {
             if at_end {
                 rp.playing = false;
             } else if now >= rp.next {
-                rp.cut = step(rp.cut, true);
+                rp.end = step(rp.end, true);
                 rp.next = now + 1.0 / rp.speed as f64;
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -3542,7 +3768,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(t("リプレイ", "Replay")).color(th.accent).size(12.0));
                     if ui.button("−1").on_hover_text(t("1本戻る", "Back one bar")).clicked() {
-                        rp.cut = step(rp.cut, false);
+                        rp.end = step(rp.end, false);
                         rp.playing = false;
                     }
                     if ui.button(if rp.playing { t("止める", "Pause") } else { t("再生", "Play") }).clicked() {
@@ -3550,13 +3776,13 @@ impl App {
                         rp.next = now;
                     }
                     if ui.button("+1").on_hover_text(t("1本進む", "Forward one bar")).clicked() {
-                        rp.cut = step(rp.cut, true);
+                        rp.end = step(rp.end, true);
                         rp.playing = false;
                     }
                     for sp in [1.0, 2.0, 5.0, 10.0] {
                         ui.selectable_value(&mut rp.speed, sp, format!("{sp}x"));
                     }
-                    ui.label(egui::RichText::new(sumi_core::timefmt::fmt_full(rp.cut, tz)).monospace().size(11.5));
+                    ui.label(egui::RichText::new(sumi_core::timefmt::fmt_full(rp.end, tz)).monospace().size(11.5));
                     if ui.button(t("終了", "Exit")).clicked() {
                         stop = true;
                     }
@@ -3587,6 +3813,12 @@ impl App {
             }
         });
     }
+}
+
+/// 値段がアラートの線に届いた・通りぬけたか。
+/// 線と同じ値段から始まったとき(現在値で追加した直後)は、いちど離れて戻ってきたら鳴らす
+fn crossed(last: Option<f64>, price: f64, line: f64) -> bool {
+    last.is_some_and(|l| l != line && (l - line) * (price - line) <= 0.0)
 }
 
 fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, col: Color32) {
@@ -3692,27 +3924,7 @@ impl eframe::App for App {
         let now = ui.input(|i| i.time);
         let now_ms = crate::now_ms();
         self.handle_drops(&ctx);
-        for (_, p, _) in &self.pops {
-            self.hub.ensure(&(p.cfg.symbol.clone(), p.cfg.tf), now);
-        }
-        if self.solo {
-            self.hub.tick(now, &[]);
-            egui::CentralPanel::no_frame().show(ui, |ui| self.pop_ui(ui, &th, now_ms, 0));
-            self.show_toasts(&ctx, &th, now);
-            return;
-        }
-        for p in &self.panes {
-            self.hub.ensure(&(p.cfg.symbol.clone(), p.cfg.tf), now);
-            for c in &p.cfg.compare {
-                self.hub.ensure(&(c.clone(), p.cfg.tf), now);
-            }
-        }
-        self.replay_tick(&ctx, &th, now);
-        self.undo_tick(&ctx, now);
-        self.screener(&ctx, &th, now);
-        self.backtest(&ctx, &th);
-        self.mt5_window(&ctx, &th, now);
-        self.mt5_warm_tick(now);
+        // 値段の取り先は、取りに行く前に決めておく(あとだと、起動してすぐの取得が違う所へ行って失敗する)
         if self.hub.mt5_base != self.s.sync_url || self.hub.mt5_key != self.s.sync_key {
             self.hub.mt5_base = self.s.sync_url.clone();
             self.hub.mt5_key = self.s.sync_key.clone();
@@ -3720,6 +3932,29 @@ impl eframe::App for App {
         if self.hub.yahoo_proxy != self.s.yahoo_proxy {
             self.hub.yahoo_proxy = self.s.yahoo_proxy.clone();
         }
+        // 画面の足・比べる銘柄の足・上位の足で計算する指標の足
+        for p in self.pops.iter().map(|p| &p.1).chain(self.panes.iter().filter(|_| !self.solo)) {
+            let sym = &p.cfg.symbol;
+            self.hub.ensure(&(sym.clone(), p.cfg.tf), now);
+            for c in &p.cfg.compare {
+                self.hub.ensure(&(c.clone(), p.cfg.tf), now);
+            }
+            for tf in p.cfg.inds.iter().chain(&self.s.global_inds).filter(|i| i.visible).filter_map(|i| i.tf).filter(|t| t.ms() > p.cfg.tf.ms()) {
+                self.hub.ensure(&(sym.clone(), tf), now);
+            }
+        }
+        if self.solo {
+            self.hub.tick(now, &[]);
+            egui::CentralPanel::no_frame().show(ui, |ui| self.pop_ui(ui, &th, now_ms, 0));
+            self.show_toasts(&ctx, &th, now);
+            return;
+        }
+        self.replay_tick(&ctx, &th, now);
+        self.undo_tick(&ctx, now);
+        self.screener(&ctx, &th, now);
+        self.backtest(&ctx, &th);
+        self.mt5_window(&ctx, &th, now);
+        self.mt5_warm_tick(now);
         let watch: Vec<String> = if self.s.show_side { self.watch_vis.clone() } else { Vec::new() };
         self.hub.tick(now, &watch);
         self.net_tick(now);
@@ -3759,5 +3994,55 @@ fn solo_param() -> Option<usize> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_line_needs_a_real_crossing() {
+        assert!(!crossed(None, 100.0, 100.0));
+        // 現在値で追加した直後に、少し動いただけでは鳴らない
+        assert!(!crossed(Some(100.0), 101.0, 100.0));
+        assert!(crossed(Some(101.0), 100.0, 100.0));
+        assert!(crossed(Some(101.0), 99.0, 100.0));
+        assert!(!crossed(Some(101.0), 102.0, 100.0));
+    }
+
+    #[test]
+    fn first_sync_keeps_what_was_added_here() {
+        let base = App::default_doc();
+        assert!(base.get("fb_session").is_none() && base.get("sync_uid").is_none());
+        // 同期先: 配色と画面の銘柄を変え、FX のリストを消してある
+        let mut remote = base.clone();
+        remote["theme"] = json!("Washi");
+        remote["panes"][0]["symbol"] = json!("YAHOO:7203.T");
+        remote["lists"].as_array_mut().unwrap().remove(1);
+        // この端末: 線を1本描き、スクリプトを足し、銘柄を変えてある
+        let mut local = base.clone();
+        local["drawings"] = json!({"BINANCE:BTCUSDT": [{"kind": "HLine", "pts": [[1, 5.0]], "color": [1, 2, 3, 4], "width": 1.0, "text": "", "id": 7}]});
+        local["scripts"].as_array_mut().unwrap().push(json!({"name": "mine", "src": "x"}));
+        local["panes"][0]["symbol"] = json!("BINANCE:ETHUSDT");
+        let m = crate::merge::merge3(&base, &remote, &local);
+        assert_eq!(m["theme"], json!("Washi"));
+        assert_eq!(m["panes"][0]["symbol"], json!("YAHOO:7203.T"));
+        assert_eq!(m["lists"].as_array().unwrap().len(), 2);
+        assert_eq!(m["drawings"]["BINANCE:BTCUSDT"][0]["id"], json!(7));
+        assert!(m["scripts"].as_array().unwrap().iter().any(|s| s["name"] == "mine"));
+        assert!(serde_json::from_value::<Saved>(m).is_ok());
+    }
+
+    #[test]
+    fn old_saved_data_gets_ids() {
+        let mut v = serde_json::to_value(Saved::default()).unwrap();
+        v["drawings"] = json!({"X": [{"kind": "HLine", "pts": [[1, 0.1]], "color": [1, 2, 3, 4], "width": 1.0, "text": ""}]});
+        let mut s: Saved = serde_json::from_value(v).unwrap();
+        fill_ids(&mut s);
+        assert!(s.drawings["X"][0].id > 0);
+        // 番号も値段も、JSON を通してずれない
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!((back.drawings["X"][0].id, back.drawings["X"][0].pts[0].1), (s.drawings["X"][0].id, 0.1));
     }
 }

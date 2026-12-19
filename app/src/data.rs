@@ -44,6 +44,26 @@ impl Tf {
             _ => t.div_euclid(self.ms()),
         }
     }
+    /// この時刻が入る足の始まり(週足は月曜、月足は1日から。UTC)
+    pub fn start(self, t: i64) -> i64 {
+        const DAY: i64 = 86_400_000;
+        match self {
+            Tf::W1 => self.bucket(t) * 7 * DAY - 3 * DAY,
+            Tf::Mo1 => {
+                let d = timefmt::to_datetime(t, 0);
+                timefmt::days_from_civil(d.year, d.month, 1) * DAY
+            }
+            _ => t.div_euclid(self.ms()) * self.ms(),
+        }
+    }
+    /// この時刻に始まる足が閉じる時刻
+    pub fn end(self, t: i64) -> i64 {
+        match self {
+            // 月の長さはまちまち。データ元によって月初が前の日の夜になるので、1日送ってから数える
+            Tf::Mo1 => self.start(self.start(t + 86_400_000) + 32 * 86_400_000) - (self.start(t + 86_400_000) - t).max(0),
+            _ => t + self.ms(),
+        }
+    }
     /// MT5 での時間足の名前
     fn mt5(self) -> &'static str {
         ["M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4", "D1", "W1", "MN1"][self as usize]
@@ -69,6 +89,23 @@ impl Tf {
             Tf::W1 => ("1wk", "max", "3mo", None),
             Tf::Mo1 => ("1mo", "max", "6mo", None),
         }
+    }
+    /// 更新のとき、gap(最後に持っている足からの経過ミリ秒)を埋められる範囲。None なら最初から取り直す
+    fn yahoo_update(self, gap: i64) -> Option<&'static str> {
+        const DAY: i64 = 86_400_000;
+        let (_, first, update, _) = self.yahoo();
+        let days = |r: &str| match r {
+            "1d" => 1,
+            "5d" | "7d" => 5,
+            "1mo" => 28,
+            "60d" => 60,
+            "3mo" => 88,
+            "6mo" => 180,
+            "730d" => 730,
+            _ => i64::MAX / DAY,
+        };
+        // 範囲の端は営業日で数えられるので、1日の余裕をみる
+        [update, "5d", "1mo", first].into_iter().find(|r| days(r) >= days(update) && days(r) <= days(first) && gap < (days(r) - 1).max(1).saturating_mul(DAY))
     }
 }
 
@@ -166,10 +203,23 @@ pub struct Feed {
     pub coarse_before: Option<i64>,
     /// 細かい足を直近だけ取る設定のため、ここで止めている
     pub capped: bool,
+    /// 足があるのに更新できていないときの理由
+    pub stale: Option<String>,
+    /// 最後に更新できた時刻(UTC ミリ秒)
+    pub updated_ms: i64,
     /// 古い足の取り直しを、この時刻(秒)までは控える
     older_after: f64,
     ws: Option<(ewebsock::WsSender, ewebsock::WsReceiver)>,
-    ws_failed: bool,
+    /// 続けて失敗した回数(つなぎ直し・取り直しの間隔をのばすのに使う)
+    ws_fails: u32,
+    ws_after: f64,
+    /// 配信から最後に便りがあった時刻(秒)
+    ws_heard: f64,
+    fails: u32,
+    /// この時刻の足から後ろに抜けがあるかもしれないので、取り直して埋める
+    fill_from: Option<i64>,
+    /// いま取りに行っている抜けの始まり(失敗したら、もう一度取りに行く)
+    filling: Option<i64>,
     next_poll: f64,
     last_used: f64,
     busy: bool,
@@ -183,6 +233,8 @@ enum Mode {
 
 enum Msg {
     Bars(Key, Vec<Bar>, Mode),
+    /// 足は届いたが、データ元が止まっていて新しくはならない(理由つき)
+    Stale(Key, Vec<Bar>, Mode, String),
     /// 古い足がまだ届いていない(MT5 が送っている途中)。少し待ってまた聞く
     Wait(Key),
     /// 細かい足を直近だけ取る設定なので、これより前は取らない
@@ -195,6 +247,18 @@ enum Msg {
 pub struct Quote {
     pub last: f64,
     pub pct: f64,
+}
+
+impl Feed {
+    /// 足だけを入れた、つながっていないもの(点検用)
+    #[cfg(test)]
+    pub fn of(bars: Vec<Bar>) -> Self {
+        Feed { bars, ..Feed::empty(0.0) }
+    }
+
+    fn empty(now: f64) -> Self {
+        Feed { bars: Vec::new(), version: 1, status: Status::Loading, no_more: false, loading_more: false, coarse_before: None, capped: false, stale: None, updated_ms: 0, older_after: 0.0, ws: None, ws_fails: 0, ws_after: 0.0, ws_heard: now, fails: 0, fill_from: None, filling: None, next_poll: now + 15.0, last_used: now, busy: false }
+    }
 }
 
 pub struct Hub {
@@ -210,6 +274,13 @@ pub struct Hub {
     rx: Receiver<Msg>,
     ctx: egui::Context,
     next_quotes: f64,
+    /// 前に tick を呼んだときの時計(スリープから戻ったことを見分ける)
+    last_wall: i64,
+}
+
+/// n 回続けて失敗したあと、次に試すまでの秒数
+pub fn backoff(n: u32) -> f64 {
+    (5.0 * 2f64.powi(n.saturating_sub(1).min(4) as i32)).min(60.0)
 }
 
 fn get(url: String, ctx: &egui::Context, done: impl FnOnce(Result<Value, String>) + Send + 'static) {
@@ -222,6 +293,8 @@ pub fn enc(s: &str) -> String {
 }
 
 fn get_keyed(url: String, key: &str, ctx: &egui::Context, done: impl FnOnce(Result<Value, String>) + Send + 'static) {
+    // ブラウザ版で、ページと同じ場所への問い合わせか
+    let same_place = url.starts_with('/');
     #[allow(unused_mut)]
     let mut req = ehttp::Request::get(url);
     if !key.is_empty() {
@@ -237,12 +310,18 @@ fn get_keyed(url: String, key: &str, ctx: &egui::Context, done: impl FnOnce(Resu
     let ctx = ctx.clone();
     ehttp::fetch(req, move |res| {
         let out = match res {
-            Ok(r) if r.ok => serde_json::from_slice::<Value>(&r.bytes).map_err(|e| format!("応答を読めません: {e}")),
-            Ok(r) => Err(match r.status {
-                400 | 404 => "銘柄が見つかりません".to_string(),
-                429 => "アクセスが多すぎます。少し待ってください".to_string(),
-                s => format!("取得に失敗しました (HTTP {s})"),
-            }),
+            Ok(r) if r.ok => serde_json::from_slice::<Value>(&r.bytes).map_err(|e| if same_place { NO_RELAY.to_string() } else { format!("応答を読めません: {e}") }),
+            Ok(r) => {
+                // データ元からの返事は JSON。それ以外は、中継する相手がいない(ただの置き場が返した 404 など)
+                let json = serde_json::from_slice::<Value>(&r.bytes).is_ok();
+                Err(match r.status {
+                    400 | 404 if json => crate::t("銘柄が見つかりません", "Symbol not found").to_string(),
+                    404 if same_place => NO_RELAY.to_string(),
+                    401 => crate::t("ログインするか、合言葉を確かめてください", "Sign in, or check the key").to_string(),
+                    429 => crate::t("アクセスが多すぎます。少し待ってください", "Too many requests, please wait").to_string(),
+                    s => format!("{} (HTTP {s})", crate::t("取得に失敗しました", "Request failed")),
+                })
+            }
             Err(e) => Err(if cfg!(target_arch = "wasm32") { format!("接続できません(ブラウザ版の株・FXは sumi-serve 経由で開いてください): {e}") } else { format!("接続できません: {e}") }),
         };
         done(out);
@@ -254,11 +333,13 @@ fn f(v: &Value) -> f64 {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(f64::NAN)
 }
 
+const NO_RELAY: &str = "値段の中継が見つかりません(ブラウザ版の株・FX・MT5 は sumi-serve で開いてください)";
+
 fn parse_binance(v: &Value) -> Vec<Bar> {
     v.as_array()
         .map(|rows| {
             rows.iter()
-                .filter_map(|r| Some(Bar { t: r.get(0)?.as_i64()?, o: f(&r[1]), h: f(&r[2]), l: f(&r[3]), c: f(&r[4]), v: f(&r[5]) }))
+                .filter_map(|r| Some(Bar { t: r.get(0)?.as_i64()?, o: f(&r[1]), h: f(&r[2]), l: f(&r[3]), c: f(&r[4]), v: f(&r[5]), buy: Some(f(&r[9])).filter(|x| x.is_finite()) }))
                 .filter(|b| b.c.is_finite())
                 .collect()
         })
@@ -272,7 +353,7 @@ fn parse_yahoo(v: &Value) -> Result<Vec<Bar>, String> {
     };
     let mut out: Vec<Bar> = Vec::with_capacity(ts.len());
     for (i, t) in ts.iter().enumerate() {
-        let b = Bar { t: t.as_i64().unwrap_or(0) * 1000, o: f(&q["open"][i]), h: f(&q["high"][i]), l: f(&q["low"][i]), c: f(&q["close"][i]), v: f(&q["volume"][i]) };
+        let b = Bar { t: t.as_i64().unwrap_or(0) * 1000, o: f(&q["open"][i]), h: f(&q["high"][i]), l: f(&q["low"][i]), c: f(&q["close"][i]), v: f(&q["volume"][i]), buy: None };
         if b.o.is_finite() && b.h.is_finite() && b.l.is_finite() && b.c.is_finite() {
             out.push(Bar { v: if b.v.is_finite() { b.v } else { 0.0 }, ..b });
         }
@@ -284,7 +365,7 @@ fn parse_yahoo(v: &Value) -> Result<Vec<Bar>, String> {
 impl Hub {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, rx) = channel();
-        Hub { feeds: HashMap::new(), quotes: HashMap::new(), csv: HashMap::new(), yahoo_proxy: String::new(), mt5_base: String::new(), mt5_key: String::new(), tx, rx, ctx, next_quotes: 0.0 }
+        Hub { feeds: HashMap::new(), quotes: HashMap::new(), csv: HashMap::new(), yahoo_proxy: String::new(), mt5_base: String::new(), mt5_key: String::new(), tx, rx, ctx, next_quotes: 0.0, last_wall: crate::now_ms() }
     }
 
     fn yahoo_url(&self, sym: &str, interval: &str, range: &str) -> String {
@@ -323,16 +404,23 @@ impl Hub {
         get_keyed(self.mt5_url(&format!("warm?symbols={}&tfs={}", list.join(","), tf.join(","))), &self.mt5_key, &self.ctx, |_| {});
     }
 
-    fn fetch(&self, key: &Key, mode: Mode, end_time: Option<i64>) {
+    /// at: Older なら「これより前」、Merge なら「この足から後ろ」の時刻
+    fn fetch(&self, key: &Key, mode: Mode, at: Option<i64>) {
         let (sym, tf) = key.clone();
+        let gap = match (&mode, at) {
+            (Mode::Merge, Some(from)) => (crate::now_ms() - from).max(0),
+            _ => 0,
+        };
         let tx = self.tx.clone();
         let k = key.clone();
         let older = matches!(mode, Mode::Older);
         match source(&sym) {
             "BINANCE" => {
-                let limit = if matches!(mode, Mode::Merge) { 3 } else { 1000 };
+                // 1回に取れるのは 1000 本まで。それより空いたときは、最新から取り直す
+                let mode = if gap / tf.ms() > 990 { Mode::Initial } else { mode };
+                let limit = if matches!(mode, Mode::Merge) { gap / tf.ms() + 3 } else { 1000 };
                 let mut url = format!("https://data-api.binance.vision/api/v3/klines?symbol={}&interval={}&limit={limit}", code(&sym), tf.binance());
-                if let Some(e) = end_time {
+                if let Some(e) = at.filter(|_| older) {
                     url += &format!("&endTime={e}");
                 }
                 get(url, &self.ctx, move |res| {
@@ -343,9 +431,10 @@ impl Hub {
                 });
             }
             "MT5" => {
-                let limit = if matches!(mode, Mode::Merge) { 3 } else { 5000 };
+                let mode = if gap / tf.ms() > 4900 { Mode::Initial } else { mode };
+                let limit = if matches!(mode, Mode::Merge) { gap / tf.ms() + 3 } else { 5000 };
                 let mut url = self.mt5_url(&format!("bars?symbol={}&tf={}&limit={limit}", enc(code(&sym)), tf.mt5()));
-                if let Some(e) = end_time {
+                if let Some(e) = at.filter(|_| older) {
                     url += &format!("&before={}", e + 1);
                 }
                 get_keyed(url, &self.mt5_key, &self.ctx, move |res| {
@@ -356,11 +445,14 @@ impl Hub {
                                 Msg::Capped(k)
                             } else if older && bars.is_empty() && v["complete"] != true {
                                 Msg::Wait(k)
+                            } else if !older && !bars.is_empty() && v["ea"] == false {
+                                // 保存してある足は出せるが、MT5 が動いていないので新しくはならない
+                                Msg::Stale(k, bars, mode, crate::t("MT5 が止まっています", "MT5 is not running").into())
                             } else {
                                 Msg::Bars(k, bars, mode)
                             }
                         }
-                        Err(e) => Msg::Fail(k, if e.starts_with("接続できません") { MT5_NO_SERVER.to_string() } else { e }, older),
+                        Err(e) => Msg::Fail(k, if e.starts_with("接続できません") || e.starts_with("値段の中継") { MT5_NO_SERVER.to_string() } else { e }, older),
                     });
                 });
             }
@@ -375,9 +467,10 @@ impl Hub {
                 });
             }
             "YAHOO" => {
-                let (interval, first, update, agg) = tf.yahoo();
-                let merge = matches!(mode, Mode::Merge);
-                let url = self.yahoo_url(&sym, interval, if merge { update } else { first });
+                let (interval, first, _, agg) = tf.yahoo();
+                let range = if matches!(mode, Mode::Merge) { tf.yahoo_update(gap) } else { None };
+                let (merge, mode) = if range.is_some() { (true, mode) } else { (false, Mode::Initial) };
+                let url = self.yahoo_url(&sym, interval, range.unwrap_or(first));
                 get(url, &self.ctx, move |res| {
                     let _ = tx.send(match res.and_then(|v| parse_yahoo(&v)) {
                         Ok(mut bars) => {
@@ -407,7 +500,7 @@ impl Hub {
             fd.last_used = now;
             return;
         }
-        let mut feed = Feed { bars: Vec::new(), version: 1, status: Status::Loading, no_more: false, loading_more: false, coarse_before: None, capped: false, older_after: 0.0, ws: None, ws_failed: false, next_poll: now + 15.0, last_used: now, busy: false };
+        let mut feed = Feed::empty(now);
         if source(&key.0) == "MT5" {
             // 届くまでの聞き直しは、すぐ始める
             feed.next_poll = now + 1.0;
@@ -416,7 +509,7 @@ impl Hub {
             match self.csv.get(code(&key.0)) {
                 Some(base) => {
                     let step = base.windows(2).map(|w| w[1].t - w[0].t).min().unwrap_or(0);
-                    feed.bars = if key.1.ms() > step && step > 0 { sumi_core::aggregate(base, key.1.ms()) } else { base.clone() };
+                    feed.bars = if key.1.ms() > step && step > 0 { sumi_core::aggregate_by(base, |t| key.1.start(t)) } else { base.clone() };
                     feed.status = Status::Static;
                 }
                 None => feed.status = Status::Error("このファイルは読み込まれていません。もう一度ドロップしてください".into()),
@@ -424,6 +517,7 @@ impl Hub {
             feed.no_more = true;
         } else {
             self.fetch(key, Mode::Initial, None);
+            feed.busy = true;
             feed.no_more = match source(&key.0) {
                 "BINANCE" | "MT5" => false,
                 // 5分足以上の分足・時間足は、古い部分を日足でつなげる
@@ -448,6 +542,14 @@ impl Hub {
         self.feeds.remove(key);
     }
 
+    /// 取れなかったものを、すぐに取り直す
+    pub fn retry_failed(&mut self) {
+        let bad: Vec<Key> = self.feeds.iter().filter(|(_, f)| matches!(f.status, Status::Error(_))).map(|(k, _)| k.clone()).collect();
+        for k in bad {
+            self.retry(&k);
+        }
+    }
+
     pub fn add_csv(&mut self, name: &str, bars: Vec<Bar>) -> String {
         self.csv.insert(name.to_string(), bars);
         let sym = format!("CSV:{name}");
@@ -457,16 +559,55 @@ impl Hub {
 
     /// 毎フレーム呼ぶ。届いたデータを取り込み、必要なら取り直しを始める。
     pub fn tick(&mut self, now: f64, watch: &[String]) {
+        // スリープから戻ったときなど、時計が飛んでいたら、配信はつなぎ直して抜けを埋める
+        let wall = crate::now_ms();
+        let jumped = wall - self.last_wall > 30_000;
+        self.last_wall = wall;
+        if jumped {
+            for fd in self.feeds.values_mut() {
+                if fd.ws.take().is_some() {
+                    fd.fill_from = fd.fill_from.or(fd.bars.last().map(|b| b.t));
+                }
+                (fd.ws_after, fd.next_poll, fd.ws_heard, fd.busy) = (now, now, now, false);
+            }
+        }
         while let Ok(msg) = self.rx.try_recv() {
+            let (msg, stale) = match msg {
+                Msg::Stale(key, bars, mode, why) => (Msg::Bars(key, bars, mode), Some(why)),
+                m => (m, None),
+            };
             match msg {
+                Msg::Stale(..) => {}
                 Msg::Bars(key, bars, mode) => {
                     let Some(fd) = self.feeds.get_mut(&key) else { continue };
-                    fd.busy = false;
+                    if !matches!(mode, Mode::Older) {
+                        fd.busy = false;
+                        fd.fails = 0;
+                        fd.filling = None;
+                        if stale.is_none() {
+                            fd.updated_ms = wall;
+                        }
+                        fd.stale = stale;
+                    }
                     match mode {
                         Mode::Initial => {
                             if bars.is_empty() {
-                                fd.status = Status::Error(if source(&key.0) == "MT5" { MT5_WAITING.into() } else { "データがありません".into() });
+                                if fd.bars.is_empty() {
+                                    let mt5 = source(&key.0) == "MT5";
+                                    fd.status = Status::Error(if mt5 { MT5_WAITING.into() } else { crate::t("データがありません", "No data").into() });
+                                    if !mt5 {
+                                        fd.fails = 1;
+                                        fd.next_poll = now + 60.0;
+                                    }
+                                }
                             } else {
+                                // 長く空いたあとの取り直しでは、さかのぼった分と続かなくなるので入れ替える
+                                if !fd.bars.is_empty() {
+                                    (fd.no_more, fd.coarse_before, fd.capped) = (false, None, false);
+                                    if source(&key.0) == "YAHOO" {
+                                        fd.no_more = !(key.1.intraday() && key.1.ms() >= 300_000);
+                                    }
+                                }
                                 fd.bars = bars;
                                 fd.status = if source(&key.0) == "BINANCE" { Status::Loading } else { Status::Polling };
                             }
@@ -494,6 +635,9 @@ impl Hub {
                             for b in bars {
                                 merge(&mut fd.bars, b, key.1);
                             }
+                            if fd.status == Status::Loading {
+                                fd.status = Status::Polling;
+                            }
                         }
                     }
                     fd.version += 1;
@@ -512,12 +656,20 @@ impl Hub {
                 }
                 Msg::Fail(key, e, older) => {
                     if let Some(fd) = self.feeds.get_mut(&key) {
-                        fd.busy = false;
                         if older {
                             fd.loading_more = false;
                             fd.older_after = now + 3.0;
-                        } else if fd.bars.is_empty() {
-                            fd.status = Status::Error(e);
+                        } else {
+                            // 間をのばしながら取り直す。足が出ているときは、止まっていることを画面に出す
+                            fd.busy = false;
+                            fd.fails += 1;
+                            fd.fill_from = fd.filling.take().or(fd.fill_from);
+                            fd.next_poll = now + if source(&key.0) == "MT5" { 3.0 } else { backoff(fd.fails) };
+                            if fd.bars.is_empty() {
+                                fd.status = Status::Error(e);
+                            } else {
+                                fd.stale = Some(e);
+                            }
                         }
                     }
                 }
@@ -534,63 +686,91 @@ impl Hub {
         let mut to_init = Vec::new();
         for (key, fd) in self.feeds.iter_mut() {
             if fd.bars.is_empty() {
+                // 最初の取得に失敗したら、間をのばしながら取り直す(アラートだけを見ている銘柄もここで戻る)。
                 // MT5 は、データが届くまで聞き直す(聞くことで「この銘柄が欲しい」と MT5 側に伝わる)
-                if source(&key.0) == "MT5" && !fd.busy && now >= fd.next_poll && !matches!(fd.status, Status::Loading) {
+                if source(&key.0) != "CSV" && !fd.busy && now >= fd.next_poll {
                     fd.busy = true;
-                    fd.next_poll = now + 2.0;
+                    fd.next_poll = now + if source(&key.0) == "MT5" { 2.0 } else { 60.0 };
                     to_init.push(key.clone());
                 }
                 continue;
             }
             let binance = source(&key.0) == "BINANCE";
-            if binance && fd.ws.is_none() && !fd.ws_failed {
+            if binance && fd.ws.is_none() && now >= fd.ws_after {
                 let url = format!("wss://data-stream.binance.vision/ws/{}@kline_{}", code(&key.0).to_lowercase(), key.1.binance());
                 let ctx = self.ctx.clone();
+                fd.ws_heard = now;
                 match ewebsock::connect_with_wakeup(url, ewebsock::Options::default(), move || ctx.request_repaint()) {
                     Ok(pair) => fd.ws = Some(pair),
-                    Err(_) => fd.ws_failed = true,
+                    Err(_) => {
+                        fd.ws_fails += 1;
+                        fd.ws_after = now + backoff(fd.ws_fails);
+                        fd.status = Status::Polling;
+                    }
                 }
             }
             let mut dropped = false;
             if let Some((_, rx)) = &fd.ws {
                 while let Some(ev) = rx.try_recv() {
                     match ev {
-                        ewebsock::WsEvent::Opened => fd.status = Status::Live,
+                        ewebsock::WsEvent::Opened => {
+                            fd.status = Status::Live;
+                            fd.ws_heard = now;
+                            // 切れていたあいだの足を埋める
+                            fd.fill_from = fd.fill_from.or(fd.bars.last().map(|b| b.t));
+                        }
                         ewebsock::WsEvent::Message(ewebsock::WsMessage::Text(txt)) => {
                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                 let k = &v["k"];
                                 if let Some(t) = k["t"].as_i64() {
-                                    let b = Bar { t, o: f(&k["o"]), h: f(&k["h"]), l: f(&k["l"]), c: f(&k["c"]), v: f(&k["v"]) };
+                                    let b = Bar { t, o: f(&k["o"]), h: f(&k["h"]), l: f(&k["l"]), c: f(&k["c"]), v: f(&k["v"]), buy: Some(f(&k["V"])).filter(|x| x.is_finite()) };
                                     if b.c.is_finite() {
+                                        // 1本以上飛んで届いたら、その間を取りに行く
+                                        if let Some(last) = fd.bars.last().map(|b| b.t) {
+                                            if key.1.bucket(t) > key.1.bucket(last) + 1 {
+                                                fd.fill_from = fd.fill_from.or(Some(last));
+                                            }
+                                        }
                                         merge(&mut fd.bars, b, key.1);
                                         fd.version += 1;
                                         fd.status = Status::Live;
+                                        (fd.ws_heard, fd.ws_fails, fd.updated_ms, fd.stale) = (now, 0, wall, None);
                                     }
                                 }
                             }
                         }
+                        // 取引が無くても、つながっていれば ping が来る
+                        ewebsock::WsEvent::Message(_) => fd.ws_heard = now,
                         ewebsock::WsEvent::Error(_) | ewebsock::WsEvent::Closed => dropped = true,
-                        _ => {}
                     }
                 }
+                // 何も届かなくなったら、切れたとみなす
+                dropped |= now - fd.ws_heard > 90.0;
             }
             if dropped {
-                // 配信が切れたら、数秒ごとの取り直しに切り替える
+                // 配信が切れたら、数秒ごとの取り直しに切り替えて、間をあけながらつなぎ直す
                 fd.ws = None;
-                fd.ws_failed = true;
+                fd.ws_fails += 1;
+                fd.ws_after = now + backoff(fd.ws_fails);
                 fd.status = Status::Polling;
-                fd.next_poll = now;
+                fd.next_poll = fd.next_poll.min(now + 1.0);
             }
             let mt5 = source(&key.0) == "MT5";
-            let polled = mt5 || source(&key.0) == "YAHOO" || (binance && fd.ws_failed);
-            if polled && now >= fd.next_poll && !fd.busy {
+            let polled = mt5 || source(&key.0) == "YAHOO" || (binance && fd.ws.is_none());
+            let last = fd.bars[fd.bars.len() - 1].t;
+            if fd.busy || (fd.fails > 0 && now < fd.next_poll) {
+                continue;
+            }
+            let fill = fd.fill_from.take();
+            if fill.is_some() || (polled && now >= fd.next_poll) {
                 fd.busy = true;
+                fd.filling = fill;
                 fd.next_poll = now + if mt5 { 1.5 } else if binance { 4.0 } else { 15.0 };
-                to_poll.push(key.clone());
+                to_poll.push((key.clone(), fill.unwrap_or(last).min(last)));
             }
         }
-        for key in to_poll {
-            self.fetch(&key, Mode::Merge, None);
+        for (key, from) in to_poll {
+            self.fetch(&key, Mode::Merge, Some(from));
         }
         for key in to_init {
             self.fetch(&key, Mode::Initial, None);
@@ -663,6 +843,9 @@ fn merge(bars: &mut Vec<Bar>, b: Bar, tf: Tf) {
             if pos < bars.len() && tf.bucket(bars[pos].t) == bucket {
                 let t = bars[pos].t;
                 bars[pos] = Bar { t, ..b };
+            } else if pos > 0 {
+                // 抜けていた足。いちばん古い足より前は、続いているか分からないので足さない
+                bars.insert(pos, b);
             }
         }
     }
@@ -688,8 +871,31 @@ mod tests {
     }
 
     #[test]
+    fn gaps_are_covered() {
+        const DAY: i64 = 86_400_000;
+        // 空いた長さに合わせて、取る範囲を広げる
+        assert_eq!(Tf::M15.yahoo_update(3_600_000), Some("1d"));
+        assert_eq!(Tf::M15.yahoo_update(3 * DAY), Some("5d"));
+        assert_eq!(Tf::M15.yahoo_update(10 * DAY), Some("1mo"));
+        assert_eq!(Tf::M15.yahoo_update(100 * DAY), None);
+        assert_eq!(Tf::M1.yahoo_update(20 * DAY), None);
+        assert_eq!(Tf::H1.yahoo_update(DAY), Some("5d"));
+        assert_eq!(Tf::D1.yahoo_update(60 * DAY), Some("all"));
+        assert_eq!(Tf::W1.yahoo_update(20 * DAY), Some("3mo"));
+        assert!(backoff(1) < backoff(3) && backoff(50) <= 60.0);
+        // 足の始まり: 2024-01-03(水) → 週は 1/1(月)、月は 1/1
+        let wed = 1_704_240_000_000 + 5 * 3_600_000;
+        assert_eq!(Tf::W1.start(wed), 1_704_067_200_000);
+        assert_eq!(Tf::Mo1.start(wed + 20 * DAY), 1_704_067_200_000);
+        assert_eq!(Tf::H4.start(wed), 1_704_240_000_000 + 4 * 3_600_000);
+        // Binance は、買い手から仕掛けた出来高も返す
+        let v = serde_json::json!([[0, "1", "2", "0.5", "1.5", "10", 59999, "0", 5, "7", "0", "0"]]);
+        assert_eq!(parse_binance(&v)[0].delta(), Some(4.0));
+    }
+
+    #[test]
     fn merging() {
-        let b = |t: i64, c: f64| Bar { t, o: c, h: c, l: c, c, v: 1.0 };
+        let b = |t: i64, c: f64| Bar { t, o: c, h: c, l: c, c, v: 1.0, buy: None };
         let mut bars = vec![b(0, 1.0), b(60_000, 2.0)];
         merge(&mut bars, b(60_000, 3.0), Tf::M1);
         assert_eq!((bars.len(), bars[1].c), (2, 3.0));
@@ -697,6 +903,12 @@ mod tests {
         assert_eq!(bars.len(), 3);
         merge(&mut bars, b(0, 9.0), Tf::M1);
         assert_eq!((bars.len(), bars[0].c), (3, 9.0));
+        // 先に新しい足が届いていても、抜けていた足は間に入る。いちばん古い足より前は足さない
+        merge(&mut bars, b(300_000, 8.0), Tf::M1);
+        merge(&mut bars, b(180_000, 5.0), Tf::M1);
+        merge(&mut bars, b(240_000, 6.0), Tf::M1);
+        merge(&mut bars, b(-60_000, 1.0), Tf::M1);
+        assert_eq!(bars.iter().map(|x| x.t / 60_000).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
         // 日足は、同じ日の途中の時刻で届いても同じ足として置き換える
         let mut d = vec![b(86_400_000, 1.0)];
         merge(&mut d, b(86_400_000 + 3_600_000, 2.0), Tf::D1);

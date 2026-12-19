@@ -1791,7 +1791,7 @@ impl<'a> Interp<'a> {
 impl Script {
     /// 全部の足に対して実行する。inputs は input() の出現順の上書き値(NaN は既定値)。
     pub fn run(&self, bars: &[Bar], inputs: &[f64]) -> Result<ScriptResult, String> {
-        let dummy = [Bar { t: 0, o: 1.0, h: 1.0, l: 1.0, c: 1.0, v: 0.0 }];
+        let dummy = [Bar { t: 0, o: 1.0, h: 1.0, l: 1.0, c: 1.0, v: 0.0, buy: None }];
         let empty = bars.is_empty();
         let bars = if empty { &dummy[..] } else { bars };
         let mut it = Interp {
@@ -1961,7 +1961,7 @@ mod tests {
             .map(|i| {
                 let x = i as f64;
                 let c = 100.0 + (x * 0.2).sin() * 8.0 + x * 0.05;
-                Bar { t: i as i64 * 3_600_000, o: c - 0.4, h: c + 1.2, l: c - 1.1, c, v: 5.0 + (x * 0.5).cos().abs() * 9.0 }
+                Bar { t: i as i64 * 3_600_000, o: c - 0.4, h: c + 1.2, l: c - 1.1, c, v: 5.0 + (x * 0.5).cos().abs() * 9.0, buy: None }
             })
             .collect()
     }
@@ -2034,7 +2034,7 @@ mod tests {
     #[test]
     fn strategy_fills_next_open_and_stops() {
         // 終値: 10,10,12,12,9,9。3本目で買い注文 → 4本目の始値12で約定。逆指値10 → 5本目(安値9)で10で手じまい
-        let mk = |t: i64, o: f64, h: f64, l: f64, c: f64| Bar { t, o, h, l, c, v: 1.0 };
+        let mk = |t: i64, o: f64, h: f64, l: f64, c: f64| Bar { t, o, h, l, c, v: 1.0, buy: None };
         let bars = vec![mk(0, 10.0, 10.0, 10.0, 10.0), mk(1, 10.0, 10.0, 10.0, 10.0), mk(2, 10.0, 12.0, 10.0, 12.0), mk(3, 12.0, 12.5, 11.5, 12.0), mk(4, 11.0, 11.0, 9.0, 9.0), mk(5, 9.0, 9.0, 9.0, 9.0)];
         let src = "strategy(\"t\", initial_capital=1200, default_qty_type=strategy.fixed, default_qty_value=10)\nif close > close[1]\n    strategy.entry(\"L\", strategy.long)\nstrategy.exit(\"x\", \"L\", stop=10)\n";
         let r = compile(src).unwrap().run(&bars, &[]).unwrap();
@@ -2060,7 +2060,7 @@ mod tests {
     fn held(src: &str, n: usize) -> Vec<(bool, usize, usize)> {
         let b: Vec<Bar> = (0..n).map(|i| {
             let c = 100.0 + (i as f64 * 0.1).sin() * 10.0;
-            Bar { t: i as i64 * 3_600_000, o: c - 0.2, h: c + 0.6, l: c - 0.7, c, v: 10.0 }
+            Bar { t: i as i64 * 3_600_000, o: c - 0.2, h: c + 0.6, l: c - 0.7, c, v: 10.0, buy: None }
         }).collect();
         compile(src).unwrap().run(&b, &[]).unwrap().backtest.unwrap().trades.iter().map(|t| (t.long, t.entry_i, t.exit_i)).collect()
     }
@@ -2087,7 +2087,7 @@ mod tests {
 
     #[test]
     fn stop_and_limit_entries() {
-        let mk = |t: i64, o: f64, h: f64, l: f64, c: f64| Bar { t, o, h, l, c, v: 1.0 };
+        let mk = |t: i64, o: f64, h: f64, l: f64, c: f64| Bar { t, o, h, l, c, v: 1.0, buy: None };
         let bars = vec![mk(0, 10.0, 10.0, 10.0, 10.0), mk(1, 10.0, 11.0, 9.5, 10.0), mk(2, 10.0, 13.0, 10.0, 12.5), mk(3, 12.0, 12.0, 11.0, 11.0), mk(4, 8.0, 9.0, 7.0, 8.0)];
         let run = |src: &str| compile(&format!("strategy(\"t\", default_qty_type=strategy.fixed, default_qty_value=1)\n{src}")).unwrap().run(&bars, &[]).unwrap().backtest.unwrap().trades;
         let t = run("if bar_index == 0\n    strategy.entry(\"L\", strategy.long, stop=12)\n");

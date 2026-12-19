@@ -48,7 +48,29 @@ pub fn fmt_full(ms: i64, offset_min: i32) -> String {
     format!("{:04}/{:02}/{:02} {:02}:{:02}", d.year, d.month, d.day, d.hour, d.min)
 }
 
+/// 時差つきの書き方(ISO 8601)。読み直しても同じ時刻に戻る
+pub fn fmt_iso(ms: i64, offset_min: i32) -> String {
+    let d = to_datetime(ms, offset_min);
+    let a = offset_min.abs();
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}", d.year, d.month, d.day, d.hour, d.min, d.sec, if offset_min < 0 { '-' } else { '+' }, a / 60, a % 60)
+}
+
+/// 日時の後ろの時差("Z" / "+09:00" / "-0500" / "+09")を切り離す: (残り, 時差の分)
+fn split_offset(s: &str) -> (&str, i64) {
+    if let Some(r) = s.strip_suffix(['Z', 'z']) {
+        return (r, 0);
+    }
+    // 日付の区切りの "-" と間違えないよう、時刻(最初の ":")より後ろだけを見る
+    let Some(clock) = s.find(':') else { return (s, 0) };
+    let Some(k) = s[clock..].find(['+', '-']).map(|k| k + clock) else { return (s, 0) };
+    let d: String = s[k + 1..].chars().filter(|c| c.is_ascii_digit()).collect();
+    let num = |r: &str| r.parse::<i64>().unwrap_or(0);
+    let min = if d.len() >= 4 { num(&d[..2]) * 60 + num(&d[2..4]) } else { num(&d) * 60 };
+    (&s[..k], if s.as_bytes()[k] == b'-' { -min } else { min })
+}
+
 /// "1700000000" / "1700000000000" / "2024-01-31" / "2024/01/31 09:30:00" / "20240131" を UTC ミリ秒に。
+/// 時差("Z"・"+09:00" など)が書かれていれば直し、無ければ UTC とみなす。
 pub fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
     if let Ok(n) = s.parse::<f64>() {
@@ -59,19 +81,25 @@ pub fn parse_time(s: &str) -> Option<i64> {
         }
         return Some(if n > 100_000_000_000 { n } else { n * 1000 });
     }
-    let nums: Vec<i64> = s
+    let (s, off_min) = split_offset(s);
+    let mut nums: Vec<i64> = s
         .split(|c: char| !c.is_ascii_digit())
         .filter(|p| !p.is_empty())
         .filter_map(|p| p.parse().ok())
         .collect();
-    if nums.len() < 3 || nums[0] < 1900 {
+    // "20240131 09:30" のように、日付がひとかたまりのもの
+    if nums.first().is_some_and(|n| (19_000_101..=22_001_231).contains(n)) {
+        let n = nums.remove(0);
+        nums.splice(0..0, [n / 10_000, n / 100 % 100, n % 100]);
+    }
+    if nums.len() < 3 || nums[0] < 1900 || !(1..=12).contains(&nums[1]) || !(1..=31).contains(&nums[2]) {
         return None;
     }
     let days = days_from_civil(nums[0], nums[1] as u32, nums[2] as u32);
     let h = nums.get(3).copied().unwrap_or(0);
     let mi = nums.get(4).copied().unwrap_or(0);
     let se = nums.get(5).copied().unwrap_or(0);
-    Some((days * 86_400 + h * 3600 + mi * 60 + se) * 1000)
+    Some((days * 86_400 + h * 3600 + mi * 60 + se - off_min * 60) * 1000)
 }
 
 #[cfg(test)]
@@ -84,5 +112,11 @@ mod tests {
         assert_eq!((d.year, d.month, d.day, d.hour, d.min, d.sec), (2024, 2, 29, 13, 45, 10));
         assert_eq!(to_datetime(0, 540).hour, 9);
         assert_eq!(parse_time("20240101"), Some(1_704_067_200_000));
+        assert_eq!(parse_time("20240101 01:00"), Some(1_704_070_800_000));
+        assert_eq!(parse_time("2024-01-01T00:00:00-05:00"), Some(1_704_067_200_000 + 5 * 3_600_000));
+        assert_eq!(parse_time("2024-13-40"), None);
+        for off in [0, 540, -300, 330] {
+            assert_eq!(parse_time(&fmt_iso(1_704_070_800_000, off)), Some(1_704_070_800_000));
+        }
     }
 }

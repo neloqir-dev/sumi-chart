@@ -66,6 +66,9 @@ pub struct Drawing {
     pub color: [u8; 4],
     pub width: f32,
     pub text: String,
+    /// 見分けるための番号(ほかの端末と同期しても、動かした線が同じ線だと分かるように)。0 は以前の版のもの
+    #[serde(default)]
+    pub id: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -107,6 +110,9 @@ pub struct Alert {
     /// 直前に見た価格。またいだかどうかの判定に使う
     #[serde(skip)]
     pub last: Option<f64>,
+    /// 見分けるための番号
+    #[serde(default)]
+    pub id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +133,9 @@ pub struct IndCfg {
     /// 線の太さの上書き(0 は既定)
     #[serde(default)]
     pub width: f32,
+    /// 上位の足で計算する(None は画面と同じ足)
+    #[serde(default)]
+    pub tf: Option<Tf>,
     /// すべての画面で共通の指標か(描画中だけ使う印。保存先のリストで決まる)
     #[serde(skip)]
     pub global: bool,
@@ -134,7 +143,7 @@ pub struct IndCfg {
 
 impl IndCfg {
     pub fn new(uid: u64, kind: IndKind, params: Vec<f64>) -> Self {
-        IndCfg { uid, kind, params, visible: true, colors: Vec::new(), width: 0.0, global: false }
+        IndCfg { uid, kind, params, visible: true, colors: Vec::new(), width: 0.0, tf: None, global: false }
     }
 }
 
@@ -203,12 +212,34 @@ pub fn idx_to_time(bars: &[Bar], idx: f64, tf_ms: i64) -> i64 {
     bars[j].t + ((idx - j as f64) * (bars[j + 1].t - bars[j].t) as f64) as i64
 }
 
+/// v をそのまま表すのに要る小数の桁数。lo〜hi に収める。
+/// データ元によっては float(7桁ほどの精度)の端数が付くので、その分の違いは無視する
+fn digits_in(v: f64, lo: usize, hi: usize) -> usize {
+    let a = v.abs();
+    (lo..hi).find(|d| ((a * 10f64.powi(*d as i32)).round() / 10f64.powi(*d as i32) - a).abs() <= a * 2e-7).unwrap_or(hi)
+}
+
+/// 値段の桁数。大きさに合わせて、細かすぎず、端数も落とさないようにする
 pub fn fmt_price(v: f64) -> String {
     if !v.is_finite() {
         return "—".into();
     }
     let a = v.abs();
-    let d = if a >= 10_000.0 { 1 } else if a >= 100.0 { 2 } else if a >= 1.0 { 3 } else if a >= 0.01 { 5 } else { 8 };
+    let d = if a >= 10_000.0 {
+        digits_in(v, 1, 2)
+    } else if a >= 100.0 {
+        digits_in(v, 2, 3)
+    } else if a >= 1.0 {
+        digits_in(v, 3, 5)
+    } else if a >= 0.01 {
+        digits_in(v, 5, 6)
+    } else if a > 0.0 {
+        // ごく小さい値段は、0 でない数字が4〜5つ見えるところまで
+        let lead = (-a.log10()).floor() as usize;
+        digits_in(v, (lead + 4).min(14), (lead + 5).min(14))
+    } else {
+        2
+    };
     let s = format!("{v:.d$}");
     let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
     let neg = int.starts_with('-');
@@ -238,8 +269,10 @@ pub fn fmt_compact(v: f64) -> String {
         format!("{v:.1}")
     } else if a >= 1.0 {
         format!("{v:.2}")
+    } else if a >= 0.001 || a == 0.0 {
+        format!("{:.4}", v + 0.0)
     } else {
-        format!("{v:.4}")
+        fmt_price(v)
     }
 }
 
@@ -249,13 +282,22 @@ mod tests {
 
     #[test]
     fn index_time_roundtrip_and_format() {
-        let bars: Vec<Bar> = (0..5).map(|i| Bar { t: i * 60_000, o: 1.0, h: 1.0, l: 1.0, c: 1.0, v: 0.0 }).collect();
+        let bars: Vec<Bar> = (0..5).map(|i| Bar { t: i * 60_000, o: 1.0, h: 1.0, l: 1.0, c: 1.0, v: 0.0, buy: None }).collect();
         for idx in [-2.5, 0.0, 1.25, 4.0, 9.5] {
             let t = idx_to_time(&bars, idx, 60_000);
             assert!((time_to_idx(&bars, t, 60_000) - idx).abs() < 1e-6);
         }
-        assert_eq!(fmt_price(51234.56), "51,234.6");
-        assert_eq!(fmt_price(161.109), "161.11");
+        assert_eq!(fmt_price(51234.56), "51,234.56");
+        assert_eq!(fmt_price(161.109), "161.109");
+        assert_eq!(fmt_price(161.1), "161.10");
+        // EURUSD の5桁目・少ない桁の銘柄・float の端数・ごく小さい値段
+        assert_eq!(fmt_price(1.08814), "1.08814");
+        assert_eq!(fmt_price(1.0880000591278076), "1.088");
+        assert_eq!(fmt_price(213.32000732421875), "213.32");
+        assert_eq!(fmt_price(0.00001234), "0.00001234");
+        assert_eq!(fmt_price(0.000000004567), "0.000000004567");
+        assert_eq!(fmt_compact(0.00001234), "0.00001234");
+        assert_eq!(fmt_compact(-0.0), "0.0000");
         assert_eq!(fmt_price(-1234.5), "-1,234.50");
         assert_eq!(fmt_compact(1_530_000.0), "1.53M");
     }
