@@ -1183,10 +1183,6 @@ impl Pane {
         // ── 軸 ──
         let axis_x = main.right();
         p.line_segment([pos2(axis_x + 0.5, rect.top()), pos2(axis_x + 0.5, rect.bottom())], Stroke::new(1.0, th.line));
-        for v in &yt {
-            let txt = fmt_axis(*v, span);
-            p.text(pos2(axis_x + 6.0, ym.y(*v)), Align2::LEFT_CENTER, &txt, axis_font(&txt), th.dim);
-        }
         let ty = rect.bottom() - TIME_H;
         p.line_segment([pos2(rect.left(), ty + 0.5), pos2(rect.right(), ty + 0.5)], Stroke::new(1.0, th.line));
         let mut last_x = f32::MIN;
@@ -1208,16 +1204,26 @@ impl Pane {
         }
         let ly_c = fit(ly, main.top() + 8.0, main.bottom() - 8.0);
         tag(&p, pos2(rect.right(), ly_c), &fmt_price(last.c), last_col, Color32::WHITE);
+        // 値段の札と残り時間が使う高さ。目盛りの数字は、ここにかかるものを出さない
+        let mut taken = (ly_c - 14.0, ly_c + 14.0);
         let stale = feed.and_then(|f| f.stale.as_ref().map(|e| (e.clone(), f.updated_ms))).filter(|_| cx.replay_end.is_none());
         let live = cx.replay_end.is_none() && stale.is_none() && matches!(feed.map(|f| &f.status), Some(Status::Live | Status::Polling));
         if live {
             let rem = (raw[n - 1].t + tf_ms - cx.now_ms) / 1000;
             if rem > 0 && rem < tf_ms / 1000 + 1 {
                 let s = if rem >= 86_400 { format!("{}d {}h", rem / 86_400, rem % 86_400 / 3600) } else if rem >= 3600 { format!("{}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60) } else { format!("{:02}:{:02}", rem / 60, rem % 60) };
-                // 値段の札の下(入らなければ上)に。目盛りの数字と重ならないよう、下地を敷く
+                // 値段の札の下(入らなければ上)に
                 let y = if ly_c + 24.0 > main.bottom() { ly_c - 16.0 } else { ly_c + 16.0 };
-                p.rect_filled(Rect::from_min_max(pos2(axis_x + 1.0, y - 7.5), pos2(rect.right(), y + 7.5)), 0.0, th.bg);
+                taken = (taken.0.min(y - 13.0), taken.1.max(y + 13.0));
                 p.text(pos2(axis_x + 6.0, y), Align2::LEFT_CENTER, s, mono(), th.dim);
+            }
+        }
+
+        for v in &yt {
+            let y = ym.y(*v);
+            if y < taken.0 || y > taken.1 {
+                let txt = fmt_axis(*v, span);
+                p.text(pos2(axis_x + 6.0, y), Align2::LEFT_CENTER, &txt, axis_font(&txt), th.dim);
             }
         }
 

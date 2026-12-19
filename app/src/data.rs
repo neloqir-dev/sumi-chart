@@ -86,8 +86,9 @@ impl Tf {
             Tf::H1 => ("60m", "730d", "5d", None),
             Tf::H2 | Tf::H4 => ("60m", "730d", "5d", Some(self.ms())),
             Tf::D1 => ("1d", "all", "1mo", None),
-            Tf::W1 => ("1wk", "max", "3mo", None),
-            Tf::Mo1 => ("1mo", "max", "6mo", None),
+            // Yahoo の週足は、銘柄によって週の始まりの曜日が違い、長い期間では断りなく月足になる。日足からまとめる
+            Tf::W1 => ("1d", "all", "1mo", Some(self.ms())),
+            Tf::Mo1 => ("1d", "all", "3mo", Some(self.ms())),
         }
     }
     /// 最後の足が閉じてからも新しい足が無いとみなす長さ。ここまで空いたら、抜けが無いか広めに1度だけ見る
@@ -360,7 +361,13 @@ fn parse_binance(v: &Value) -> Vec<Bar> {
         .unwrap_or_default()
 }
 
-/// Yahoo は最後に「いまの値段」だけの行を付けてくる。それを、いま動いている足に取り込む。
+/// Yahoo の細かい足を tf にまとめる。日足は時刻が前の日の 23 時(UTC)になる市場もあるので、その分を送って数える
+fn gather(bars: &[Bar], tf: Tf) -> Vec<Bar> {
+    let lead = if tf.intraday() { 0 } else { 3 * 3_600_000 };
+    sumi_core::aggregate_by(bars, |t| tf.start(t + lead))
+}
+
+/// Yahoo は最後に「いまの値段」だけの行を付けてくることがある。それを、いま動いている足に取り込む。
 /// tf は受け取った足の長さ、close は取引が終わる時刻(分からなければ None)
 fn fold_live(bars: &mut Vec<Bar>, tf: Tf, close: Option<i64>) {
     const H: i64 = 3_600_000;
@@ -372,9 +379,8 @@ fn fold_live(bars: &mut Vec<Bar>, tf: Tf, close: Option<i64>) {
     let end = tf.end(p.t);
     let flat = b.o == b.h && b.h == b.l && b.l == b.c && b.v == 0.0;
     let same = match tf {
-        Tf::D1 => tf.bucket(p.t) == tf.bucket(b.t),
-        // 夏時間の切り替わりでは、次の週・月の始まりが1時間ずれる
-        Tf::W1 | Tf::Mo1 => b.t < end - 2 * H,
+        // 次の日は、夏時間の切り替わりでも 23 時間より先
+        Tf::D1 => b.t - p.t < 22 * H,
         // 取引の終わりちょうどに付く行は、新しい足ではなく最後の値段
         _ => b.t < end || (b.t == end && flat && (p.v > 0.0 || close.is_some_and(|c| b.t >= c))),
     };
@@ -385,7 +391,6 @@ fn fold_live(bars: &mut Vec<Bar>, tf: Tf, close: Option<i64>) {
     }
     // 新しい足の最初の行: 時刻を足の始まりにそろえる
     bars[n - 1].t = match tf {
-        Tf::Mo1 => tf.start(b.t + 24 * H) - (tf.start(p.t + 24 * H) - p.t),
         Tf::D1 => b.t,
         _ => p.t + (b.t - p.t) / tf.ms() * tf.ms(),
     };
@@ -396,6 +401,12 @@ fn parse_yahoo(v: &Value, tf: Tf) -> Result<Vec<Bar>, String> {
     let (Some(ts), q) = (r["timestamp"].as_array(), &r["indicators"]["quote"][0]) else {
         return Err(v["chart"]["error"]["description"].as_str().unwrap_or("この時間足のデータがありません").to_string());
     };
+    // 長い期間を頼むと、Yahoo は断りなく粗い足(週足のつもりが月足や3か月足)を返すことがある
+    let got = r["meta"]["dataGranularity"].as_str().unwrap_or("");
+    let want = tf.yahoo().0;
+    if !got.is_empty() && got != want && !(got == "1h" && want == "60m") {
+        return Err(format!("{}({want} → {got})", crate::t("頼んだものと違う長さの足が返ってきました", "Yahoo returned a different bar size")));
+    }
     let mut out: Vec<Bar> = Vec::with_capacity(ts.len());
     for (i, t) in ts.iter().enumerate() {
         let b = Bar { t: t.as_i64().unwrap_or(0) * 1000, o: f(&q["open"][i]), h: f(&q["high"][i]), l: f(&q["low"][i]), c: f(&q["close"][i]), v: f(&q["volume"][i]), buy: None };
@@ -405,6 +416,12 @@ fn parse_yahoo(v: &Value, tf: Tf) -> Result<Vec<Bar>, String> {
     }
     out.sort_by_key(|b| b.t);
     fold_live(&mut out, tf, r["meta"]["currentTradingPeriod"]["regular"]["end"].as_i64().map(|s| s * 1000));
+    // 為替の日足は、最後の終値が古いまま返ることがある。その日の値段なら、いまの値段を入れる
+    if let (Tf::D1, Some(b), p, Some(at)) = (tf, out.last_mut(), f(&r["meta"]["regularMarketPrice"]), r["meta"]["regularMarketTime"].as_i64()) {
+        if p.is_finite() && (0..22 * 3_600_000).contains(&(at * 1000 - b.t)) {
+            *b = Bar { h: b.h.max(p), l: b.l.min(p), c: p, ..*b };
+        }
+    }
     Ok(out)
 }
 
@@ -520,6 +537,7 @@ impl Hub {
                 let base = match tf {
                     Tf::M3 => Tf::M1,
                     Tf::H2 | Tf::H4 => Tf::H1,
+                    Tf::W1 | Tf::Mo1 => Tf::D1,
                     t => t,
                 };
                 let range = if matches!(mode, Mode::Merge) { tf.yahoo_update(gap, whole) } else { None };
@@ -528,8 +546,8 @@ impl Hub {
                 get(url, &self.ctx, move |res| {
                     let _ = tx.send(match res.and_then(|v| parse_yahoo(&v, base)) {
                         Ok(mut bars) => {
-                            if let Some(p) = agg {
-                                bars = sumi_core::aggregate(&bars, p);
+                            if agg.is_some() {
+                                bars = gather(&bars, tf);
                                 // 更新時は先頭の足が途中からの集計になるので捨てる
                                 if merge && bars.len() > 1 {
                                     bars.remove(0);
@@ -968,7 +986,7 @@ mod tests {
         assert_eq!(Tf::M1.yahoo_update(20 * DAY, false), None);
         assert_eq!(Tf::H1.yahoo_update(DAY, false), Some("5d"));
         assert_eq!(Tf::D1.yahoo_update(60 * DAY, false), Some("all"));
-        assert_eq!(Tf::W1.yahoo_update(20 * DAY, false), Some("3mo"));
+        assert_eq!(Tf::W1.yahoo_update(20 * DAY, false), Some("1mo"));
         assert!(backoff(1) < backoff(3) && backoff(50) <= 60.0);
         // 足の始まり: 2024-01-03(水) → 週は 1/1(月)、月は 1/1
         let wed = 1_704_240_000_000 + 5 * 3_600_000;
@@ -997,14 +1015,41 @@ mod tests {
         // 取引の終わりちょうどの行は、足にしない。ふつうに始まった足は残す
         assert_eq!(fold(Tf::M15, None, vec![full(0), flat(15 * M, 13.0)]).len(), 1);
         assert_eq!(fold(Tf::M15, None, vec![full(0), full(15 * M)]).len(), 2);
-        // 週足: 月曜の行と、今日だけの行。夏時間で1時間早く始まる次の週は、別の足
-        let day = 1440;
-        assert_eq!(fold(Tf::W1, None, vec![full(0), row((4 * day + 900) * M, 11.0, 11.5, 8.0, 10.5, 1.0)]), vec![(0, 12.0, 10.5, 5.0)]);
-        assert_eq!(fold(Tf::W1, None, vec![full(0), full((7 * day - 60) * M)]).len(), 2);
-        // 月足: 1/1 と 1/20 は同じ足、2/1 は別の足
-        let jan = 1_704_067_200_000 / M;
-        assert_eq!(fold(Tf::Mo1, None, vec![full(jan * M), full((jan + 19 * day) * M)]).len(), 1);
-        assert_eq!(fold(Tf::Mo1, None, vec![full(jan * M), full((jan + 31 * day) * M)]), vec![(jan, 12.0, 11.0, 5.0), (jan + 31 * day, 12.0, 11.0, 5.0)]);
+        // 日足: 同じ日の行はまとめ、夏時間で1時間早く始まる次の日は別の足
+        assert_eq!(fold(Tf::D1, None, vec![full(0), flat(390 * M, 13.0)]), vec![(0, 13.0, 13.0, 5.0)]);
+        assert_eq!(fold(Tf::D1, None, vec![full(870 * M), full((870 + 1380) * M)]).len(), 2);
+    }
+
+    #[test]
+    fn yahoo_weeks_start_on_monday_everywhere() {
+        const DAY: i64 = 86_400;
+        // 2026-12-07(月)から2週間ぶんの日足。lead は、足の時刻が日付の変わり目からずれている秒数
+        let reply = |size: &str, lead: i64| {
+            let mon = 1_796_601_600 + lead;
+            let days: Vec<i64> = (0..10).map(|i| mon + (i + i / 5 * 2) * DAY).collect();
+            let row = |f: &dyn Fn(f64) -> f64| (0..10).map(|i| f(i as f64)).collect::<Vec<_>>();
+            serde_json::json!({"chart": {"result": [{
+                "meta": {"dataGranularity": size, "regularMarketPrice": 130.0, "regularMarketTime": days[9] + 6 * 3600},
+                "timestamp": days,
+                "indicators": {"quote": [{"open": row(&|i| 100.0 + i), "high": row(&|i| 102.0 + i), "low": row(&|i| 99.0 + i), "close": row(&|i| 101.0 + i), "volume": row(&|_| 10.0)}]}
+            }]}})
+        };
+        // 東京(0時)・ニューヨーク(14:30)・夏時間の為替(前の日の23時)で、同じ月曜になる
+        for lead in [0, 14 * 3600 + 1800, -3600] {
+            let d = parse_yahoo(&reply("1d", lead), Tf::D1).unwrap();
+            // 最後の日足には、いまの値段が入る
+            assert_eq!((d.len(), d[9].c, d[9].h, d[8].c), (10, 130.0, 130.0, 109.0));
+            let w = gather(&d, Tf::W1);
+            assert_eq!(w.iter().map(|b| b.t).collect::<Vec<_>>(), [1_796_601_600_000, 1_797_206_400_000], "{lead}");
+            assert_eq!((w[0].o, w[0].h, w[0].l, w[0].c, w[0].v), (100.0, 106.0, 99.0, 105.0, 50.0));
+            assert_eq!((w[1].o, w[1].c), (105.0, 130.0));
+            assert_eq!(gather(&d, Tf::Mo1).len(), 1);
+        }
+        // 頼んだものより粗い足は出さない
+        assert!(parse_yahoo(&reply("1mo", 0), Tf::D1).is_err());
+        assert!(parse_yahoo(&reply("1h", 0), Tf::H1).is_ok());
+        // 月足は、月末でも毎回全部は取り直さない
+        assert_eq!(Tf::Mo1.yahoo_update(30 * DAY * 1000, false), Some("3mo"));
     }
 
     #[test]
