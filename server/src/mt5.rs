@@ -47,6 +47,16 @@ pub struct Store {
     at_once: usize,
 }
 
+/// 1時間より長い足か
+fn slow(tf: &str) -> bool {
+    matches!(tf, "H2" | "H4" | "D1" | "W1" | "MN1")
+}
+/// MT5 に「この時刻から後ろ」と頼むときの時刻(秒)。業者の時差が1時間動くと、いま動いている足が
+/// 範囲から外れて止まる(月足なら月末まで)ので、長い足は少し手前から頼む
+fn ask_from(tf: &str, last_ms: Option<i64>) -> i64 {
+    last_ms.map_or(0, |t| t / 1000 - if slow(tf) { 3700 } else { 0 })
+}
+
 const FINE: [&str; 3] = ["M1", "M3", "M5"];
 /// 細かい足を過去まで取らない設定のとき、取っておく日数
 const FINE_DAYS: i64 = 31;
@@ -357,7 +367,7 @@ impl Store {
                 continue; // 画面に出ているので、もう頼んである
             }
             let s = self.series(&k.0, &k.1);
-            let (first, last) = (s.older.last().or(s.bars.first()).map(|b| b.0 / 1000).unwrap_or(0), s.bars.last().map(|b| b.0 / 1000).unwrap_or(0));
+            let (first, last) = (s.older.last().or(s.bars.first()).map(|b| b.0 / 1000).unwrap_or(0), ask_from(&k.1, s.bars.last().map(|b| b.0)));
             out.push_str(&format!("B\t{}\t{}\t{last}\t{first}\t{}\t10\n", k.0, k.1, s.complete as u8));
         }
     }
@@ -433,11 +443,43 @@ impl Store {
         }
     }
 
+    /// 業者の夏時間が切り替わると、MT5 側の時差の計算が1時間動き、もう持っている足が1時間ずれた時刻で
+    /// 届き直す。それを見分けて、二重に持たないようにする
+    fn undo_clock_change(tf: &str, have: &[Bar], add: &mut Vec<Bar>) {
+        const HOUR: i64 = 3_600_000;
+        let Some(last) = have.last() else { return };
+        // 同じ足がその後も動いたもの: 始値は同じで、高値・安値は広がるだけ
+        let grown = |old: &Bar, new: &Bar| old.1[0] == new.1[0] && new.1[1] >= old.1[1] && new.1[2] <= old.1[2] && new.1[4] >= old.1[4];
+        if slow(tf) {
+            for b in add.iter_mut() {
+                if have.iter().rev().take(3).any(|h| h.0 == b.0) {
+                    continue;
+                }
+                if let Some(h) = have.iter().rev().take(3).find(|h| (h.0 - b.0).abs() == HOUR && grown(h, b)) {
+                    b.0 = h.0;
+                }
+            }
+            return;
+        }
+        // 1時間以下の足: 最後の1時間ぶんが、そっくり1時間あとの時刻で届いたとき
+        let tail: Vec<&Bar> = have.iter().rev().take_while(|h| h.0 >= last.0 - HOUR).collect();
+        let again = |h: &Bar, exact: bool| add.iter().any(|b| b.0 == h.0 + HOUR && if exact { b.1 == h.1 } else { grown(h, b) });
+        if last.1[4] > 0.0 && tail.iter().enumerate().all(|(k, h)| again(h, k > 0 || tail.len() == 1)) {
+            let times: Vec<i64> = tail.iter().map(|h| h.0 + HOUR).collect();
+            add.retain(|b| !times.contains(&b.0));
+        }
+    }
+
     fn push(&mut self, sym: &str, tf: &str, mut add: Vec<Bar>, done: bool) {
         add.sort_by_key(|b| b.0);
         add.dedup_by_key(|b| b.0);
         let dir = self.dir.clone();
         let s = self.series(sym, tf);
+        if add.last().zip(s.bars.last()).is_some_and(|(a, h)| a.0 >= h.0 - 3_600_000) {
+            Self::undo_clock_change(tf, &s.bars, &mut add);
+            add.sort_by_key(|b| b.0);
+            add.dedup_by_key(|b| b.0);
+        }
         if let (Some(a0), Some(a1)) = (add.first().map(|b| b.0), add.last().map(|b| b.0)) {
             if s.oldest().is_some_and(|o| a1 < o) {
                 // さかのぼって届いた分。新しい順にためるだけ
@@ -481,7 +523,7 @@ impl Store {
         for (sym, tf) in keys {
             let done = self.done_flag(&sym, &tf);
             let s = self.series(&sym, &tf);
-            let (first, last) = (s.oldest().map(|t| t / 1000).unwrap_or(0), s.bars.last().map(|b| b.0 / 1000).unwrap_or(0));
+            let (first, last) = (s.oldest().map(|t| t / 1000).unwrap_or(0), ask_from(&tf, s.bars.last().map(|b| b.0)));
             out.push_str(&format!("B\t{sym}\t{tf}\t{last}\t{first}\t{done}\n"));
         }
         // 裏での取り寄せ: 過去がまだ揃っていないか、30秒以上更新していないものを、毎回2つずつ順番に。
@@ -501,7 +543,7 @@ impl Store {
             let done = self.done_flag(&k.0, &k.1);
             let s = self.series(&k.0, &k.1);
             s.tried = Some(Instant::now());
-            let (first, last) = (s.oldest().map(|t| t / 1000).unwrap_or(0), s.bars.last().map(|b| b.0 / 1000).unwrap_or(0));
+            let (first, last) = (s.oldest().map(|t| t / 1000).unwrap_or(0), ask_from(&k.1, s.bars.last().map(|b| b.0)));
             out.push_str(&format!("B\t{}\t{}\t{last}\t{first}\t{done}\t2\n", k.0, k.1));
         }
         self.bulk_step(&mut out);
@@ -825,6 +867,37 @@ pub fn handle(mut req: tiny_http::Request, url: &str, store: &std::sync::Mutex<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_clock_change_does_not_duplicate_bars() {
+        const H: i64 = 3_600_000;
+        let dir = std::env::temp_dir().join(format!("sumi-mt5-dst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = |t: i64, c: f64, v: f64| (t, [c, c + 1.0, c - 1.0, c, v]);
+        let mut st = Store::new(dir.clone());
+        let times = |st: &mut Store, tf: &str| {
+            let s = st.series("X", tf);
+            s.flatten();
+            s.bars.iter().map(|x| (x.0 / H, x.1[4])).collect::<Vec<_>>()
+        };
+        // 月足が、1時間あと・1時間前の時刻で届き直しても、同じ足のまま新しくなる
+        st.push("X", "MN1", vec![b(0, 1.0, 5.0), b(720 * H, 2.0, 5.0)], false);
+        st.push("X", "MN1", vec![(721 * H, [2.0, 3.5, 1.0, 3.2, 9.0])], false);
+        st.push("X", "MN1", vec![(719 * H, [2.0, 3.6, 1.0, 3.3, 10.0])], false);
+        assert_eq!(times(&mut st, "MN1"), [(0, 5.0), (720, 10.0)]);
+        // 1時間足: 金曜の最後の2本が1時間あとで届き直し、そのあとに新しい足が続く
+        st.push("X", "H1", vec![b(8 * H, 1.0, 3.0), b(9 * H, 2.0, 4.0), b(10 * H, 3.0, 5.0)], false);
+        st.push("X", "H1", vec![b(10 * H, 2.0, 4.0), b(11 * H, 3.0, 5.0), b(60 * H, 4.0, 6.0)], false);
+        assert_eq!(times(&mut st, "H1"), [(8, 3.0), (9, 4.0), (10, 5.0), (60, 6.0)]);
+        // ふつうの続きは、そのまま足される
+        st.push("X", "H1", vec![b(60 * H, 4.0, 7.0), b(61 * H, 4.0, 1.0)], false);
+        assert_eq!(times(&mut st, "H1")[3..], [(60, 7.0), (61, 1.0)]);
+        st.push("X", "H4", vec![b(0, 1.0, 3.0), b(4 * H, 2.0, 4.0)], false);
+        st.push("X", "H4", vec![b(4 * H, 2.0, 5.0), b(8 * H, 2.0, 1.0)], false);
+        assert_eq!(times(&mut st, "H4"), [(0, 3.0), (4, 5.0), (8, 1.0)]);
+        assert_eq!((ask_from("H1", Some(7_200_000)), ask_from("D1", Some(7_200_000)), ask_from("D1", None)), (7200, 3500, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn push_merges_in_any_order_and_survives_reload() {

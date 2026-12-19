@@ -45,10 +45,15 @@ pub(crate) fn respond(req: tiny_http::Request, status: u16, ctype: &str, body: V
     let _ = req.respond(tiny_http::Response::from_data(body).with_status_code(status).with_header(header));
 }
 
+/// 価格チャートの取得か。"%2e%2e" のように書きかえた上のフォルダへの移動も通さない
+fn chart_only(rest: &str) -> bool {
+    let path = rest.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().replace("%2e", ".");
+    path.starts_with("v8/finance/chart/") && !path.contains("..") && !path.contains("%2f") && !path.contains("%5c") && !path.contains(['\\', '@']) && !rest.contains("//")
+}
+
 fn proxy(rest: &str) -> Result<Vec<u8>, (u16, String)> {
     // 中継するのは価格チャートの取得だけ。ほかの宛先には使えないようにする
-    let ok = rest.starts_with("v8/finance/chart/") && !rest.contains("..") && !rest.contains('@') && !rest.contains("//");
-    if !ok {
+    if !chart_only(rest) {
         return Err((403, "not allowed".into()));
     }
     let mut res = ureq::get(&format!("{UPSTREAM}{rest}"))
@@ -215,41 +220,71 @@ fn main() {
             println!("注意: --key がないので、同じネットワークの誰でも同期データ(/state)を読み書きできます");
         }
     }
-    let gate = Gate { key, hosts };
     println!("同期データの保存先: {}", data.display());
-    let root = dir.canonicalize().unwrap_or(dir);
-    let mut workers = Vec::new();
-    for _ in 0..8 {
-        let (server, root, gate, data, lock, mt5) = (server.clone(), root.clone(), gate.clone(), data.clone(), lock.clone(), mt5.clone());
-        workers.push(std::thread::spawn(move || loop {
-            let Ok(req) = server.recv() else { break };
-            let url = req.url().to_string();
-            let path = url.split('?').next().unwrap_or("/").to_string();
-            let is_get = *req.method() == tiny_http::Method::Get;
-            if path == "/state" && (is_get || *req.method() == tiny_http::Method::Post || *req.method() == tiny_http::Method::Put) {
-                state(req, &data, &gate, &lock);
-            } else if path.starts_with("/mt5/") {
-                mt5::handle(req, &url, &mt5, &gate);
-            } else if !is_get {
-                respond(req, 405, "text/plain", b"GET only".to_vec());
-            } else if let Some(rest) = url.strip_prefix("/yahoo/") {
-                match proxy(rest) {
-                    Ok(body) => respond(req, 200, "application/json", body),
-                    Err((code, msg)) => respond(req, code, "text/plain; charset=utf-8", msg.into_bytes()),
-                }
-            } else {
-                let rel = path.trim_start_matches('/');
-                let file = root.join(if rel.is_empty() { "index.html" } else { rel });
-                // web フォルダの外は返さない
-                match file.canonicalize().ok().filter(|f| f.starts_with(&root) && f.is_file()).and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
-                    Some((f, body)) => respond(req, 200, content_type(&f), body),
-                    None => respond(req, 404, "text/plain", b"not found".to_vec()),
-                }
-            }
-        }));
-    }
-    for w in workers {
+    let site = Site { root: dir.canonicalize().unwrap_or(dir), gate: Gate { key, hosts }, data, lock, mt5 };
+    for w in serve(server, std::sync::Arc::new(site), 8) {
         let _ = w.join();
+    }
+}
+
+/// 受け答えに使うもの一式
+struct Site {
+    root: PathBuf,
+    gate: Gate,
+    data: PathBuf,
+    lock: std::sync::Arc<std::sync::Mutex<()>>,
+    mt5: std::sync::Arc<std::sync::Mutex<mt5::Store>>,
+}
+
+/// 本文が付いているか。tiny_http は、読まずに断っても、閉じるときに本文の残りを待つ
+fn has_body(req: &tiny_http::Request) -> bool {
+    req.body_length().is_some_and(|n| n > 0) || header(req, "Transfer-Encoding").is_some()
+}
+
+/// n 本で受ける。本文が付いたものは別に1本立てて受け取る
+/// (途中で止まった送り手が何人いても、ほかの人のページや値段が止まらないように)
+fn serve(server: std::sync::Arc<tiny_http::Server>, site: std::sync::Arc<Site>, n: usize) -> Vec<std::thread::JoinHandle<()>> {
+    (0..n)
+        .map(|_| {
+            let (server, site) = (server.clone(), site.clone());
+            std::thread::spawn(move || {
+                while let Ok(req) = server.recv() {
+                    if has_body(&req) {
+                        let site = site.clone();
+                        // 立てられないほど混んでいたら、その1件だけをあきらめる
+                        let _ = std::thread::Builder::new().spawn(move || answer(req, &site));
+                    } else {
+                        answer(req, &site);
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+fn answer(req: tiny_http::Request, site: &Site) {
+    let url = req.url().to_string();
+    let path = url.split('?').next().unwrap_or("/").to_string();
+    let is_get = *req.method() == tiny_http::Method::Get;
+    if path == "/state" && (is_get || *req.method() == tiny_http::Method::Post || *req.method() == tiny_http::Method::Put) {
+        state(req, &site.data, &site.gate, &site.lock);
+    } else if path.starts_with("/mt5/") {
+        mt5::handle(req, &url, &site.mt5, &site.gate);
+    } else if !is_get {
+        respond(req, 405, "text/plain", b"GET only".to_vec());
+    } else if let Some(rest) = url.strip_prefix("/yahoo/") {
+        match proxy(rest) {
+            Ok(body) => respond(req, 200, "application/json", body),
+            Err((code, msg)) => respond(req, code, "text/plain; charset=utf-8", msg.into_bytes()),
+        }
+    } else {
+        let rel = path.trim_start_matches('/');
+        let file = site.root.join(if rel.is_empty() { "index.html" } else { rel });
+        // web フォルダの外は返さない
+        match file.canonicalize().ok().filter(|f| f.starts_with(&site.root) && f.is_file()).and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
+            Some((f, body)) => respond(req, 200, content_type(&f), body),
+            None => respond(req, 404, "text/plain", b"not found".to_vec()),
+        }
     }
 }
 
@@ -274,6 +309,56 @@ mod tests {
         assert!(!ok(None, Some("cross-site"), Some("127.0.0.1:4174")));
         assert!(!ok(Some("http://evil.example:4174"), Some("same-origin"), Some("evil.example:4174")));
         assert!(!ok(Some("null"), None, Some("127.0.0.1:4174")) && !ok(None, None, None));
+    }
+
+    #[test]
+    fn relay_is_for_charts_only() {
+        assert!(chart_only("v8/finance/chart/USDJPY%3DX?interval=1d&range=all") && chart_only("v8/finance/chart/BRK.B?range=1d"));
+        for bad in ["v7/finance/quote", "v8/finance/chart/../../v1/x", "v8/finance/chart/%2e%2e/%2E%2E/v1/x", "v8/finance/chart/.%2e/x", "v8/finance/chart/..%2fx", "v8/finance/chart/a//b", "v8/finance/chart/@evil"] {
+            assert!(!chart_only(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stalled_uploads_do_not_block_others() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sumi-stall-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("web")).unwrap();
+        std::fs::write(dir.join("web/index.html"), "ok").unwrap();
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let site = Site {
+            root: dir.join("web").canonicalize().unwrap(),
+            gate: Gate::default(),
+            data: dir.join("state.json"),
+            lock: Default::default(),
+            mt5: std::sync::Arc::new(std::sync::Mutex::new(mt5::Store::new(dir.join("mt5")))),
+        };
+        let workers = serve(server.clone(), std::sync::Arc::new(site), 2);
+        // 大きな本文を送ると言って、途中で止まる。断られる相手(Origin 違い)や、知らない宛先でも
+        let stuck: Vec<_> = (0..12)
+            .map(|i| {
+                let mut c = std::net::TcpStream::connect(addr).unwrap();
+                let (path, extra) = [("/state", ""), ("/state", "Origin: https://evil.example\r\n"), ("/mt5/push?symbol=A&tf=H1", ""), ("/nowhere", "")][i % 4];
+                write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Length: 100000\r\n\r\nabc").unwrap();
+                c
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        write!(c, "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        drop(stuck);
+        for _ in 0..workers.len() {
+            server.unblock();
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 一時フォルダと空いているポートで、同期の受け答えを確かめる
