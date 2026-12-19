@@ -214,7 +214,8 @@ pub fn compute(id: &str, params: &[f64], bars: &[Bar], up: Rgba, down: Rgba) -> 
         "ichimoku" => {
             let mid = |len: usize| zip2(&ta::highest(&s.h, len), &ta::lowest(&s.l, len), |a, b| (a + b) / 2.0);
             let (tenkan, kijun) = (mid(u(0)), mid(u(1)));
-            let disp = u(1) as i32;
+            // いまの足も1本目と数えるので、ずらすのは期間より1本少ない(26 なら 25 本)
+            let disp = (u(1) as i32 - 1).max(0);
             let span_a = zip2(&tenkan, &kijun, |a, b| (a + b) / 2.0);
             out.plots.push(Plot::line("転換線", tenkan, AI));
             out.plots.push(Plot::line("基準線", kijun, SHU));
@@ -482,6 +483,13 @@ impl IndicatorOutput {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ichimoku_shift_counts_the_current_bar() {
+        let b: Vec<crate::Bar> = (0..80).map(|i| crate::Bar { t: i, o: 1.0, h: 2.0, l: 0.5, c: 1.0, v: 1.0, buy: None }).collect();
+        let o = super::compute("ichimoku", &[9.0, 26.0, 52.0], &b, [0; 4], [0; 4]);
+        assert_eq!(o.plots.iter().map(|p| p.offset).collect::<Vec<_>>(), vec![0, 0, -25, 25, 25]);
+    }
+
     use super::*;
 
     fn sample(n: usize) -> Vec<Bar> {

@@ -113,6 +113,21 @@ pub fn parse_csv(text: &str) -> Vec<Bar> {
         // MT5 の書き出しは、出来高(vol)が 0 で、ティック数(tickvol)だけ入っていることがある
         Some(Cols { t, clock, ohlc, v: find(&["volume", "出来高", "tickvol", "vol", "v"]) })
     }
+    /// 引用符の中の区切りは、区切りとみなさずに分ける("1,234.5" など)
+    fn split(line: &str, sep: char) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut quoted = false;
+        for c in line.chars() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if c == sep && !quoted {
+                out.push(String::new());
+            } else {
+                out.last_mut().unwrap().push(c);
+            }
+        }
+        out.iter().map(|s| s.trim().to_string()).collect()
+    }
     let mut out = Vec::new();
     let mut head: Option<Cols> = None;
     for line in text.trim_start_matches('\u{feff}').lines() {
@@ -121,7 +136,8 @@ pub fn parse_csv(text: &str) -> Vec<Bar> {
             continue;
         }
         let sep = if line.contains('\t') { '\t' } else if line.contains(';') && !line.contains(',') { ';' } else { ',' };
-        let cols: Vec<&str> = line.split(sep).map(|s| s.trim().trim_matches('"')).collect();
+        let fields = split(line, sep);
+        let cols: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
         if cols.len() < 5 {
             continue;
         }
@@ -131,16 +147,19 @@ pub fn parse_csv(text: &str) -> Vec<Bar> {
                 continue;
             }
         }
+        let num = |i: usize| cols.get(i).and_then(|s| s.replace(',', "").parse::<f64>().ok()).filter(|x| x.is_finite());
         let plain;
         let c = match &head {
             Some(h) => h,
             None => {
-                let k = (cols[1].contains(':') && timefmt::parse_time(cols[0]).is_some()) as usize;
+                // 2列目が時刻か。"153500" のような区切りの無いものは、値段として読むと高値・安値が合わないことで見分ける
+                let fits = |k: usize| matches!((num(k), num(k + 1), num(k + 2), num(k + 3)), (Some(o), Some(h), Some(l), Some(c)) if h >= o.max(c) && l <= o.min(c));
+                let bare = matches!(cols[1].len(), 3..=6) && cols[1].bytes().all(|c| c.is_ascii_digit()) && timefmt::parse_time(&format!("{} {}", cols[0], cols[1])).is_some() && fits(2) && !fits(1);
+                let k = ((cols[1].contains(':') || bare) && timefmt::parse_time(cols[0]).is_some()) as usize;
                 plain = Cols { t: 0, clock: (k == 1).then_some(1), ohlc: [1 + k, 2 + k, 3 + k, 4 + k], v: Some(5 + k) };
                 &plain
             }
         };
-        let num = |i: usize| cols.get(i).and_then(|s| s.replace(',', "").parse::<f64>().ok()).filter(|x| x.is_finite());
         let day = cols.get(c.t).copied().unwrap_or("");
         let t = match c.clock.and_then(|k| cols.get(k)) {
             Some(clock) => timefmt::parse_time(&format!("{day} {clock}")),
@@ -214,6 +233,16 @@ mod tests {
         assert_eq!((m[0].t, m[0].o, m[0].c, m[0].v), (1_704_067_200_000 + 3_600_000, 1.0, 1.5, 77.0));
         let mt4 = parse_csv("2024.01.01,01:00,1,2,0.5,1.5,9\n");
         assert_eq!((mt4[0].t, mt4[0].v), (1_704_067_200_000 + 3_600_000, 9.0));
+        // 時刻に区切りが無い(見出しあり・なし)。値段だけの行は、値段として読む
+        let at = 1_704_067_200_000 + (15 * 60 + 35) * 60_000;
+        assert_eq!(parse_csv("<DATE>,<TIME>,<OPEN>,<HIGH>,<LOW>,<CLOSE>,<VOL>\n20240101,153500,1,2,0.5,1.5,9\n")[0].t, at);
+        let n = parse_csv("20240101,153500,1,2,0.5,1.5,9\n20240101,154000,1.5,2,1,1.2,8\n");
+        assert_eq!((n.len(), n[0].t, n[0].o, n[0].v), (2, at, 1.0, 9.0));
+        let p = parse_csv("20240101,1500,1520,1490,1510,30000\n");
+        assert_eq!((p[0].t, p[0].o, p[0].v), (1_704_067_200_000, 1500.0, 30000.0));
+        // 桁区切りの付いた数を引用符で囲んだもの
+        let q = parse_csv("\"日付\",\"始値\",\"高値\",\"安値\",\"終値\",\"出来高\"\n\"2024/01/01\",\"33,193.5\",\"33,300\",\"33,000\",\"33,200\",\"1,234,500\"\n");
+        assert_eq!((q[0].o, q[0].h, q[0].l, q[0].c, q[0].v), (33193.5, 33300.0, 33000.0, 33200.0, 1_234_500.0));
         // 時差つきの日時は UTC に直す
         let z = parse_csv("time,open,high,low,close\n2024-01-01T09:00:00+09:00,1,2,0.5,1.5\n2024-01-01T01:00:00Z,1,2,0.5,1.5\n");
         assert_eq!((z[0].t, z[1].t), (1_704_067_200_000, 1_704_067_200_000 + 3_600_000));

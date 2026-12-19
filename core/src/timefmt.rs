@@ -60,8 +60,8 @@ fn split_offset(s: &str) -> (&str, i64) {
     if let Some(r) = s.strip_suffix(['Z', 'z']) {
         return (r, 0);
     }
-    // 日付の区切りの "-" と間違えないよう、時刻(最初の ":")より後ろだけを見る
-    let Some(clock) = s.find(':') else { return (s, 0) };
+    // 日付の区切りの "-" と間違えないよう、時刻(最初の ":"、無ければ "T" か空白)より後ろだけを見る
+    let Some(clock) = s.find(':').or_else(|| s.find(['T', 't', ' '])) else { return (s, 0) };
     let Some(k) = s[clock..].find(['+', '-']).map(|k| k + clock) else { return (s, 0) };
     let d: String = s[k + 1..].chars().filter(|c| c.is_ascii_digit()).collect();
     let num = |r: &str| r.parse::<i64>().unwrap_or(0);
@@ -69,7 +69,18 @@ fn split_offset(s: &str) -> (&str, i64) {
     (&s[..k], if s.as_bytes()[k] == b'-' { -min } else { min })
 }
 
-/// "1700000000" / "1700000000000" / "2024-01-31" / "2024/01/31 09:30:00" / "20240131" を UTC ミリ秒に。
+/// "153500" / "1535" / "93000" のように区切りのない時刻を (時, 分, 秒) に
+fn compact_clock(s: &str) -> Option<[i64; 3]> {
+    let n: i64 = s.parse().ok()?;
+    match s.len() {
+        3 | 4 => Some([n / 100, n % 100, 0]),
+        5 | 6 => Some([n / 10_000, n / 100 % 100, n % 100]),
+        _ => None,
+    }
+}
+
+/// "1700000000"(秒。ミリ・マイクロ・ナノ秒も桁数で見分ける) / "2024-01-31" / "2024/01/31 09:30:00" /
+/// "20240131" / "20240131 153500" / "20240131153500" / "2024/01/31 3:35 PM" を UTC ミリ秒に。
 /// 時差("Z"・"+09:00" など)が書かれていれば直し、無ければ UTC とみなす。
 pub fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
@@ -79,16 +90,28 @@ pub fn parse_time(s: &str) -> Option<i64> {
             let (y, m, d) = (n / 10_000, (n / 100 % 100) as u32, (n % 100) as u32);
             return Some(days_from_civil(y, m, d) * 86_400_000);
         }
-        return Some(if n > 100_000_000_000 { n } else { n * 1000 });
+        // 年月日と時刻がひとかたまりのもの(12桁・14桁)
+        if s.bytes().all(|c| c.is_ascii_digit()) && (s.len() == 12 || s.len() == 14) {
+            if let Some(t) = parse_time(&format!("{} {}", &s[..8], &s[8..])) {
+                return Some(t);
+            }
+        }
+        return Some(match n {
+            100_000_000_000_000_001.. => n / 1_000_000,
+            100_000_000_000_001.. => n / 1000,
+            100_000_000_001.. => n,
+            _ => n * 1000,
+        });
     }
     let (s, off_min) = split_offset(s);
-    let mut nums: Vec<i64> = s
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| p.parse().ok())
-        .collect();
+    let parts: Vec<&str> = s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).collect();
+    let mut nums: Vec<i64> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+    if nums.len() != parts.len() {
+        return None;
+    }
+    let lump = nums.first().is_some_and(|n| (19_000_101..=22_001_231).contains(n));
     // "20240131 09:30" のように、日付がひとかたまりのもの
-    if nums.first().is_some_and(|n| (19_000_101..=22_001_231).contains(n)) {
+    if lump {
         let n = nums.remove(0);
         nums.splice(0..0, [n / 10_000, n / 100 % 100, n % 100]);
     }
@@ -96,9 +119,23 @@ pub fn parse_time(s: &str) -> Option<i64> {
         return None;
     }
     let days = days_from_civil(nums[0], nums[1] as u32, nums[2] as u32);
-    let h = nums.get(3).copied().unwrap_or(0);
-    let mi = nums.get(4).copied().unwrap_or(0);
-    let se = nums.get(5).copied().unwrap_or(0);
+    // 2月30日のような、無い日付
+    if civil_from_days(days) != (nums[0], nums[1] as u32, nums[2] as u32) {
+        return None;
+    }
+    let at = |k: usize| nums.get(k).copied().unwrap_or(0);
+    let lone = parts.get(if lump { 1 } else { 3 }).filter(|_| !s.contains(':')).and_then(|p| compact_clock(p));
+    let [mut h, mi, se] = lone.unwrap_or([at(3), at(4), at(5)]);
+    let up = s.to_uppercase().replace('.', "");
+    if (up.contains("PM") || up.contains("午後")) && h < 12 {
+        h += 12;
+    } else if (up.contains("AM") || up.contains("午前")) && h == 12 {
+        h = 0;
+    }
+    // 24:00 は次の日の 0 時
+    if !(h < 24 || (h == 24 && mi == 0 && se == 0)) || mi >= 60 || se >= 60 {
+        return None;
+    }
     Some((days * 86_400 + h * 3600 + mi * 60 + se - off_min * 60) * 1000)
 }
 
@@ -115,6 +152,19 @@ mod tests {
         assert_eq!(parse_time("20240101 01:00"), Some(1_704_070_800_000));
         assert_eq!(parse_time("2024-01-01T00:00:00-05:00"), Some(1_704_067_200_000 + 5 * 3_600_000));
         assert_eq!(parse_time("2024-13-40"), None);
+        assert_eq!(parse_time("2024-02-30"), None);
+        assert_eq!((parse_time("2024-01-01 25:00"), parse_time("2024-01-01 10:75")), (None, None));
+        // 区切りのない時刻
+        let at = |h: i64, m: i64, s: i64| Some(1_704_067_200_000 + (h * 3600 + m * 60 + s) * 1000);
+        for (s, want) in [
+            ("20240101 153500", at(15, 35, 0)), ("20240101 1535", at(15, 35, 0)), ("20240101 93000", at(9, 30, 0)), ("20240101 000000", at(0, 0, 0)),
+            ("20240101153500", at(15, 35, 0)), ("202401011535", at(15, 35, 0)), ("20240101T153500Z", at(15, 35, 0)), ("20240101T153500+0900", at(6, 35, 0)),
+            ("2024-01-01 153500", at(15, 35, 0)), ("2024-01-01 24:00", at(24, 0, 0)), ("2024-01-01 15:35:10.250", at(15, 35, 10)),
+            ("2024/01/01 3:35 PM", at(15, 35, 0)), ("2024/01/01 12:05:00 AM", at(0, 5, 0)), ("2024/01/01 12:05 p.m.", at(12, 5, 0)), ("2024/01/01 午後3:35", at(15, 35, 0)),
+            ("1704067200", at(0, 0, 0)), ("1704067200000", at(0, 0, 0)), ("1704067200000000", at(0, 0, 0)), ("1704067200000000000", at(0, 0, 0)),
+        ] {
+            assert_eq!(parse_time(s), want, "{s}");
+        }
         for off in [0, 540, -300, 330] {
             assert_eq!(parse_time(&fmt_iso(1_704_070_800_000, off)), Some(1_704_070_800_000));
         }
