@@ -229,6 +229,8 @@ fn sticky_menu<R>(ui: &mut Ui, label: impl Into<String>, add: impl FnOnce(&mut U
 /// 低い画面(横向きのスマホなど)で、メニューの下が切れないよう縦に送れるようにする
 fn scrolled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let h = ui.ctx().content_rect().height() - 60.0;
+    // メニューは、決めておかないと 400 で頭打ちになる
+    ui.set_max_height(h);
     egui::ScrollArea::vertical().max_height(h).show(ui, add).inner
 }
 
