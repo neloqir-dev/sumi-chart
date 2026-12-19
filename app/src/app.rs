@@ -220,10 +220,16 @@ fn sticky_menu<R>(ui: &mut Ui, label: impl Into<String>, add: impl FnOnce(&mut U
     let cfg = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let label: String = label.into();
     if is_in_menu(ui) {
-        SubMenuButton::new(label).config(cfg).ui(ui, add);
+        SubMenuButton::new(label).config(cfg).ui(ui, |ui| scrolled(ui, add));
     } else {
-        MenuButton::new(label).config(cfg).ui(ui, add);
+        MenuButton::new(label).config(cfg).ui(ui, |ui| scrolled(ui, add));
     }
+}
+
+/// 低い画面(横向きのスマホなど)で、メニューの下が切れないよう縦に送れるようにする
+fn scrolled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let h = ui.ctx().content_rect().height() - 60.0;
+    egui::ScrollArea::vertical().max_height(h).show(ui, add).inner
 }
 
 /// 窓を画面に収める。狭い画面では左右いっぱいに置き、入りきらない中身は横にも送れるようにする
@@ -269,6 +275,10 @@ pub struct App {
     ind_filter: String,
     ind_settings: Option<(usize, u64)>,
     show_scripts: bool,
+    /// 指で操作する端末(スマホ・タブレットのブラウザ)
+    coarse: bool,
+    /// 書きかけのスクリプトの名前 (今の名前, 入力中の名前)
+    script_edit: Option<(String, String)>,
     script_sel: usize,
     show_settings: bool,
     /// 画面が狭い(スマホなど)。毎フレーム決め直す
@@ -405,6 +415,7 @@ impl App {
             s.sync_uid = s.fb_session.as_ref().map(|x| x.uid.clone()).unwrap_or_default();
         }
         fill_ids(&mut s);
+        split_twins(&mut s);
         // 以前の版の「1つだけのリスト」を引き継ぐ
         if !s.watch.is_empty() {
             let old = std::mem::take(&mut s.watch);
@@ -509,6 +520,8 @@ impl App {
             ind_filter: String::new(),
             ind_settings: None,
             show_scripts: false,
+            coarse: coarse_pointer(),
+            script_edit: None,
             script_sel: 0,
             show_settings: false,
             narrow: false,
@@ -867,6 +880,44 @@ impl App {
         }
     }
 
+    // ───────────── スクリプトの名前 ─────────────
+    /// 別ウィンドウ・テンプレート・「元に戻す」の控えも含めて、スクリプトの名前を付け替える
+    fn rename_refs(&mut self, old: &str, new: &str) {
+        let (from, to) = (IndKind::Script(old.into()), IndKind::Script(new.into()));
+        let inds = self.panes.iter_mut().chain(self.pops.iter_mut().map(|p| &mut p.1)).flat_map(|p| p.cfg.inds.iter_mut());
+        for i in inds.chain(self.s.global_inds.iter_mut()).chain(self.s.templates.iter_mut().flat_map(|x| x.inds.iter_mut())) {
+            if i.kind == from {
+                i.kind = to.clone();
+            }
+        }
+        for s in self.undo.iter_mut().chain(self.redo.iter_mut()).chain([&mut self.snap_cur]) {
+            if let Ok(mut v) = serde_json::from_str::<Value>(s) {
+                crate::merge::rename_script_refs(&mut v, old, new);
+                *s = v.to_string();
+            }
+        }
+    }
+
+    /// 足したスクリプトの番号を返す。名前がほかと重なるときは、重ならない名前にする
+    fn add_script(&mut self, name: &str, src: impl Into<String>) -> usize {
+        let name = crate::merge::free_name(name, |n| self.s.scripts.iter().any(|d| d.name == n));
+        self.s.scripts.push(ScriptDoc { name, src: src.into() });
+        self.s.scripts.len() - 1
+    }
+
+    /// 書きかけの名前を確定する。空なら元のまま、ほかと重なるなら重ならない名前にする
+    fn commit_script_name(&mut self) {
+        let Some((old, new)) = self.script_edit.take() else { return };
+        let new = new.trim();
+        let Some(k) = self.s.scripts.iter().position(|d| d.name == old) else { return };
+        if new.is_empty() || new == old {
+            return;
+        }
+        let new = crate::merge::free_name(new, |n| self.s.scripts.iter().any(|d| d.name == n));
+        self.s.scripts[k].name = new.clone();
+        self.rename_refs(&old, &new);
+    }
+
     // ───────────── 同期 ─────────────
     /// ほかの端末と共有する中身(端末ごとの項目は除く)
     fn shared_doc(&mut self) -> Value {
@@ -909,6 +960,7 @@ impl App {
                 ns.layout = ns.layout.min(LAYOUTS.len() - 1);
                 ns.next_uid = ns.next_uid.max(self.s.next_uid);
                 fill_ids(&mut ns);
+                split_twins(&mut ns);
                 self.snap_commit();
                 let before = std::mem::take(&mut self.snap_cur);
                 // 選んでいる描画は、番号で探し直す
@@ -963,6 +1015,8 @@ impl App {
         self.sync_busy = false;
         self.sync_pending = None;
         self.sync_next = 0.0;
+        // 前の同期先に頼んだ分の返事は、届いても使わない
+        self.net.sync_gen += 1;
     }
 
     fn sync_pull(&mut self, manual: bool) {
@@ -1020,21 +1074,26 @@ impl App {
             return;
         }
         let first = self.s.sync_base.is_empty();
-        let local = self.shared_doc();
+        let before = self.shared_doc();
+        let mut base = if first { Self::default_doc() } else { serde_json::from_str(&self.s.sync_base).unwrap_or(Value::Null) };
+        crate::merge::fill_ids(&mut base);
+        let mut local = before.clone();
+        let renamed = crate::merge::split_names(&base, &mut local, &remote);
         let merged = if first {
             // この端末で初めて同期する: 設定は相手に合わせ、この端末で足した線・銘柄・スクリプトなどは残す
-            let base = Self::default_doc();
             if local != base && local != remote {
                 self.keep_backup();
                 self.toast(t("初めての同期: この端末で足したものも残してまとめました。前の状態には、設定の「同期」から戻せます", "First sync: kept what you added here and merged it. Settings → Sync can restore the previous state"));
             }
             crate::merge::merge3(&base, &remote, &local)
         } else {
-            let mut base: Value = serde_json::from_str(&self.s.sync_base).unwrap_or(Value::Null);
-            crate::merge::fill_ids(&mut base);
             crate::merge::merge3(&base, &local, &remote)
         };
-        if merged != local && !self.apply_shared(merged.clone()) {
+        for (old, new) in &renamed {
+            self.rename_refs(old, new);
+            self.toast(format!("{old} → {new}: {}", t("ほかの端末にも同じ名前のスクリプトがあったので、この端末の方の名前を変えました", "another device has a script with this name, so the one here was renamed")));
+        }
+        if merged != before && !self.apply_shared(merged.clone()) {
             self.sync_status = t("同期先のデータを読めませんでした", "Could not read the synced data").into();
             return;
         }
@@ -1092,7 +1151,8 @@ impl App {
     fn net_tick(&mut self, now: f64) {
         while let Ok(msg) = self.net.rx.try_recv() {
             match msg {
-                NetMsg::Pulled(res) => {
+                NetMsg::Pulled(g, _) | NetMsg::Pushed(g, _) if g != self.net.sync_gen => {}
+                NetMsg::Pulled(_, res) => {
                     self.sync_busy = false;
                     let manual = std::mem::take(&mut self.sync_manual);
                     match res {
@@ -1122,7 +1182,7 @@ impl App {
                         }
                     }
                 }
-                NetMsg::Pushed(res) => {
+                NetMsg::Pushed(_, res) => {
                     self.sync_busy = false;
                     let sent = self.sync_pending.take();
                     match res {
@@ -1438,14 +1498,8 @@ impl App {
     fn open_csv(&mut self, name: &str, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         if text.contains("indicator(") || text.contains("study(") || text.contains("strategy(") {
-            let mut nm = name.to_string();
-            let mut k = 2;
-            while self.s.scripts.iter().any(|d| d.name == nm) {
-                nm = format!("{name} {k}");
-                k += 1;
-            }
-            self.s.scripts.push(ScriptDoc { name: nm.clone(), src: text.to_string() });
-            self.script_sel = self.s.scripts.len() - 1;
+            self.script_sel = self.add_script(name, text);
+            let nm = self.s.scripts[self.script_sel].name.clone();
             self.show_scripts = true;
             self.toast(format!("{nm}: {}", t("スクリプトとして取り込みました", "imported as a script")));
             return;
@@ -1554,7 +1608,7 @@ impl App {
                 if rest {
                     sticky_menu(ui, t("メニュー", "Menu"), |ui| {
                         ui.set_min_width(170.0);
-                        if self.narrow {
+                        if self.narrow || self.coarse {
                             ui.spacing_mut().interact_size.y = 32.0;
                             ui.spacing_mut().button_padding.y = 7.0;
                         }
@@ -3025,9 +3079,14 @@ impl App {
         }
 
         // スクリプト
+        // 名前は、書き終えて欄を離れたときに確定する
+        let name_id = egui::Id::unique("script_name");
+        if self.script_edit.is_some() && !ctx.memory(|m| m.has_focus(name_id)) {
+            self.commit_script_name();
+        }
         let mut open = self.show_scripts;
         let mut add: Option<String> = None;
-        let mut delete: Option<String> = None;
+        let mut delete: Option<usize> = None;
         let mut sample_bt = false;
         fit(ctx, egui::Window::new(t("自作指標スクリプト", "Indicator scripts")).open(&mut open), [120.0, 70.0], [720.0, 480.0]).show(ctx, |ui| {
             self.script_sel = self.script_sel.min(self.s.scripts.len().saturating_sub(1));
@@ -3045,9 +3104,9 @@ impl App {
                         sample_bt = true;
                     }
                     if ui.button(t("＋ 新しく書く", "+ New script")).clicked() {
-                        let name = format!("{} {}", t("スクリプト", "Script"), self.s.scripts.len() + 1);
-                        self.s.scripts.push(ScriptDoc { name: name.clone(), src: format!("indicator(\"{name}\", overlay=true)\nlen = input.int(20, \"{}\")\nplot(ta.sma(close, len))\n", t("期間", "Length")) });
-                        self.script_sel = self.s.scripts.len() - 1;
+                        self.commit_script_name();
+                        let name = crate::merge::free_name(t("スクリプト", "Script"), |n| self.s.scripts.iter().any(|d| d.name == n));
+                        self.script_sel = self.add_script(&name, format!("indicator(\"{name}\", overlay=true)\nlen = input.int(20, \"{}\")\nplot(ta.sma(close, len))\n", t("期間", "Length")));
                     }
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical().id_salt("slist").max_height(if narrow { 110.0 } else { f32::INFINITY }).show(ui, |ui| {
@@ -3065,19 +3124,13 @@ impl App {
                         ui.label(t("スクリプトがありません", "No scripts"));
                         return;
                     };
-                    let old = doc.name.clone();
                     ui.horizontal(|ui| {
                         ui.label(t("名前", "Name"));
-                        ui.add(egui::TextEdit::singleline(&mut doc.name).desired_width(240.0));
-                    });
-                    if doc.name != old && !doc.name.is_empty() {
-                        // 名前を変えたら、チャートに置いてある分も付け替える
-                        for i in self.panes.iter_mut().flat_map(|p| p.cfg.inds.iter_mut()).chain(self.s.global_inds.iter_mut()) {
-                            if i.kind == IndKind::Script(old.clone()) {
-                                i.kind = IndKind::Script(doc.name.clone());
-                            }
+                        let mut name = self.script_edit.as_ref().filter(|(o, _)| *o == doc.name).map(|(_, n)| n.clone()).unwrap_or_else(|| doc.name.clone());
+                        if ui.add(egui::TextEdit::singleline(&mut name).id(name_id).desired_width(240.0)).changed() {
+                            self.script_edit = Some((doc.name.clone(), name));
                         }
-                    }
+                    });
                     let check = sumi_core::script::compile(&doc.src).and_then(|sc| sc.run(&[], &[]).map(|_| ()));
                     egui::ScrollArea::vertical().id_salt("code").max_height((ui.available_height() - if narrow { 110.0 } else { 64.0 }).max(80.0)).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut doc.src).code_editor().desired_width(f32::INFINITY).desired_rows(20));
@@ -3091,7 +3144,7 @@ impl App {
                             add = Some(doc.name.clone());
                         }
                         if ui.button(t("削除", "Delete")).clicked() {
-                            delete = Some(doc.name.clone());
+                            delete = Some(sel);
                         }
                         ui.label(egui::RichText::new(t("Pine Script の指標はそのまま貼り付けられます(.pine ファイルは窓にドロップ)。ta.* / math.* / input.* / plot / hline / fill / bgcolor / plotshape", "Paste Pine Script indicators as they are, or drop a .pine file on the window. ta.* math.* input.* plot hline fill bgcolor plotshape")).color(th.dim).size(11.0));
                     });
@@ -3099,12 +3152,14 @@ impl App {
             });
         });
         self.show_scripts = open;
-        if let Some(name) = delete {
-            self.s.scripts.retain(|d| d.name != name);
-            for p in &mut self.panes {
-                p.cfg.inds.retain(|i| i.kind != IndKind::Script(name.clone()));
+        if let Some(k) = delete.filter(|k| *k < self.s.scripts.len()) {
+            self.script_edit = None;
+            let name = self.s.scripts.remove(k).name;
+            let gone = IndKind::Script(name);
+            for p in self.panes.iter_mut().chain(self.pops.iter_mut().map(|p| &mut p.1)) {
+                p.cfg.inds.retain(|i| i.kind != gone);
             }
-            self.s.global_inds.retain(|i| i.kind != IndKind::Script(name.clone()));
+            self.s.global_inds.retain(|i| i.kind != gone);
         }
         if let Some(name) = add {
             self.add_ind(IndKind::Script(name));
@@ -3299,8 +3354,14 @@ impl App {
                             }
                         } else {
                             ui.label(t("サーバー", "Server"));
+                            let before = self.s.sync_url.clone();
                             ui.add(egui::TextEdit::singleline(&mut self.s.sync_url).desired_width(fw).hint_text(if cfg!(target_arch = "wasm32") { t("空欄 = いま開いているサーバー", "empty = this server") } else { "http://127.0.0.1:4174" }));
                             ui.end_row();
+                            if before != self.s.sync_url {
+                                // 別のサーバーの記録と比べると、こちらの線やリストを「消された」と取り違える
+                                self.sync_reset();
+                                self.sync_next = ui.input(|i| i.time) + 3.0;
+                            }
                             ui.label(t("合言葉", "Key"));
                             ui.add(egui::TextEdit::singleline(&mut self.s.sync_key).password(true).desired_width(fw).hint_text(t("サーバーを --key 付きで動かした場合だけ", "only if the server runs with --key")));
                             ui.end_row();
@@ -3484,9 +3545,7 @@ impl App {
             self.ai_send();
         }
         if let Some(code) = save_script {
-            let name = format!("{} {}", t("AIスクリプト", "AI script"), self.s.scripts.len() + 1);
-            self.s.scripts.push(ScriptDoc { name, src: code });
-            self.script_sel = self.s.scripts.len() - 1;
+            self.script_sel = self.add_script(t("AIスクリプト", "AI script"), code);
             self.show_scripts = true;
         }
 
@@ -4234,7 +4293,8 @@ impl eframe::App for App {
         self.narrow = screen.width() < NARROW;
         self.side_sheet &= self.narrow;
         // 指で押すところは大きくする
-        let big = self.narrow || ctx.input(|i| i.any_touches());
+        // (触れているあいだだけ大きくすると、押した瞬間に並びがずれて、離したときに別のボタンの上になる)
+        let big = self.narrow || self.coarse;
         let sheet = self.side_sheet;
         let watch: Vec<String> = if sheet || (self.s.show_side && !self.narrow) { self.watch_vis.clone() } else { Vec::new() };
         self.hub.tick(now, &watch);
@@ -4291,6 +4351,28 @@ fn solo_param() -> Option<usize> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         None
+    }
+}
+
+/// 指で操作する端末か。起動したときに決め、途中では変えない
+fn coarse_pointer() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|m| m.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// 同じ名前のスクリプトが2つあれば、後の方の名前を変える(前の版では作れてしまい、片方を消すと両方消えた)
+fn split_twins(s: &mut Saved) {
+    for k in 1..s.scripts.len() {
+        let name = s.scripts[k].name.clone();
+        if s.scripts[..k].iter().any(|d| d.name == name) {
+            s.scripts[k].name = crate::merge::free_name(&name, |n| s.scripts.iter().any(|d| d.name == n));
+        }
     }
 }
 

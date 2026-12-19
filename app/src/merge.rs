@@ -112,6 +112,56 @@ pub fn fill_ids(doc: &mut Value) {
     }
 }
 
+/// 指標が指しているスクリプトの名前を付け替える(画面・テンプレート・控えのどこにあっても)
+pub fn rename_script_refs(v: &mut Value, old: &str, new: &str) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if k == "Script" && x.as_str() == Some(old) {
+                    *x = new.into();
+                } else {
+                    rename_script_refs(x, old, new);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| rename_script_refs(x, old, new)),
+        _ => {}
+    }
+}
+
+/// まだ使われていない名前にする(「名前」「名前 2」「名前 3」…)
+pub fn free_name(want: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(want) {
+        return want.to_string();
+    }
+    (2..).map(|k| format!("{want} {k}")).find(|n| !taken(n)).unwrap_or_default()
+}
+
+/// 2台が別々に作ったスクリプトやテンプレートの名前がぶつかっていたら、この端末の方の名前を変えて両方残す。
+/// 変えたスクリプトの (前の名前, 新しい名前) を返す
+pub fn split_names(base: &Value, local: &mut Value, remote: &Value) -> Vec<(String, String)> {
+    let mut renamed = Vec::new();
+    for key in ["scripts", "templates"] {
+        let find = |doc: &Value, n: &str| doc[key].as_array().and_then(|a| a.iter().find(|v| v["name"] == n)).cloned();
+        let names: Vec<String> = local[key].as_array().into_iter().flatten().filter_map(|v| v["name"].as_str().map(String::from)).collect();
+        for n in names {
+            let clash = find(base, &n).is_none() && find(remote, &n).is_some_and(|r| find(local, &n).as_ref() != Some(&r));
+            if !clash {
+                continue;
+            }
+            let new = free_name(&n, |x| find(local, x).is_some() || find(remote, x).is_some());
+            if let Some(v) = local[key].as_array_mut().and_then(|a| a.iter_mut().find(|v| v["name"] == n.as_str())) {
+                v["name"] = new.as_str().into();
+            }
+            if key == "scripts" {
+                rename_script_refs(local, &n, &new);
+                renamed.push((n, new));
+            }
+        }
+    }
+    renamed
+}
+
 #[derive(Clone, Copy)]
 enum Key {
     Id,
@@ -218,6 +268,21 @@ fn merge_positional(path: &mut Vec<String>, b: &[Value], l: &[Value], r: &[Value
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn same_new_name_on_two_devices_keeps_both() {
+        let base = json!({"scripts": [{"name": "A", "src": "a"}], "templates": []});
+        let mut local = json!({"scripts": [{"name": "A", "src": "a2"}, {"name": "S 7", "src": "mine"}], "templates": [], "global_inds": [{"uid": 1, "kind": {"Script": "S 7"}}]});
+        let remote = json!({"scripts": [{"name": "A", "src": "a"}, {"name": "S 7", "src": "theirs"}], "templates": []});
+        assert_eq!(split_names(&base, &mut local, &remote), vec![("S 7".to_string(), "S 7 2".to_string())]);
+        assert_eq!(local["global_inds"][0]["kind"]["Script"], "S 7 2");
+        let m = merge3(&base, &local, &remote);
+        let src = |n: &str| m["scripts"].as_array().unwrap().iter().find(|s| s["name"] == n).map(|s| s["src"].clone());
+        assert_eq!((src("A"), src("S 7"), src("S 7 2")), (Some(json!("a2")), Some(json!("theirs")), Some(json!("mine"))));
+        // そろったあとは、もう変えない
+        let mut again = m.clone();
+        assert!(split_names(&remote, &mut again, &m).is_empty());
+    }
 
     fn doc() -> Value {
         json!({

@@ -7,9 +7,10 @@ use crate::cloud::{self, FbConfig, Pre, Session};
 
 pub enum NetMsg {
     /// 同期データを受け取った: (版の印, 中身)。Ok(None) は置き場にまだ何もない
-    Pulled(Result<Option<(String, Value)>, String>),
+    /// 先頭は頼んだときの世代。同期先を変えたあとに届いた、前の同期先の返事を捨てるために使う
+    Pulled(u64, Result<Option<(String, Value)>, String>),
     /// 送れた(新しい版の印)・ほかの端末が先に書いていた・失敗
-    Pushed(Result<String, PushErr>),
+    Pushed(u64, Result<String, PushErr>),
     /// Firebase にログインした・トークンを取り直した
     Auth(Result<Session, String>),
     /// ログインが切れていて、トークンを取り直せない(もう一度ログインしてもらう)
@@ -45,6 +46,8 @@ pub struct Net {
     tx: Sender<NetMsg>,
     pub rx: Receiver<NetMsg>,
     ctx: egui::Context,
+    /// 同期先の世代。変えるたびに増やす
+    pub sync_gen: u64,
 }
 
 pub const AI_MODELS: [(&str, &str); 4] = [
@@ -86,7 +89,7 @@ fn fail(res: &ehttp::Response) -> String {
 impl Net {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, rx) = channel();
-        Net { tx, rx, ctx }
+        Net { tx, rx, ctx, sync_gen: 0 }
     }
 
     fn fetch(&self, req: ehttp::Request, map: impl FnOnce(Result<ehttp::Response, String>) -> NetMsg + Send + 'static) {
@@ -99,14 +102,15 @@ impl Net {
 
     /// 同期データを読む
     pub fn pull(&self, target: &Target) {
+        let gen = self.sync_gen;
         match target.clone() {
             Target::Serve { url, key } => {
                 let mut req = ehttp::Request::get(state_url(&url));
                 if !key.is_empty() {
                     req.headers.insert("X-Sumi-Key", key);
                 }
-                self.fetch(req, |res| {
-                    NetMsg::Pulled(match res {
+                self.fetch(req, move |res| {
+                    NetMsg::Pulled(gen, match res {
                         Err(e) => Err(e),
                         Ok(r) if r.status == 404 => Ok(None),
                         Ok(r) if !r.ok => Err(fail(&r)),
@@ -141,12 +145,12 @@ impl Net {
                                     Ok(r) if !r.ok => Err(fire_fail(&r)),
                                     Ok(r) => serde_json::from_slice::<Value>(&r.bytes).map_err(|e| e.to_string()).and_then(|rows| cloud::assemble(&cfg, &session.uid, &rows)),
                                 };
-                                let _ = tx.send(NetMsg::Pulled(out));
+                                let _ = tx.send(NetMsg::Pulled(gen, out));
                                 ctx2.request_repaint();
                             });
                         }
                         other => {
-                            let _ = tx.send(NetMsg::Pulled(other.map(|_| None)));
+                            let _ = tx.send(NetMsg::Pulled(gen, other.map(|_| None)));
                             ctx.request_repaint();
                         }
                     }
@@ -157,6 +161,7 @@ impl Net {
 
     /// 同期データを書く。expect は前に読んだ版の印(None は「まだ何も無いはず」)。force なら前提なしで上書き
     pub fn push(&self, target: &Target, expect: Option<&str>, force: bool, data: Value) {
+        let gen = self.sync_gen;
         match target {
             Target::Serve { url, key } => {
                 let saved_at = crate::now_ms().max(expect.and_then(|e| e.parse::<i64>().ok()).unwrap_or(0) + 1);
@@ -170,7 +175,7 @@ impl Net {
                     req.headers.insert("X-Sumi-Key", key);
                 }
                 self.fetch(req, move |res| {
-                    NetMsg::Pushed(match res {
+                    NetMsg::Pushed(gen, match res {
                         Err(e) => Err(PushErr::Other(e)),
                         Ok(r) if r.status == 409 => Err(PushErr::Conflict),
                         Ok(r) if !r.ok => Err(PushErr::Other(fail(&r))),
@@ -185,8 +190,8 @@ impl Net {
                 let mut req = ehttp::Request::post(cfg.commit_url(), body);
                 req.headers.insert("Content-Type", "application/json");
                 req.headers.insert("Authorization", format!("Bearer {}", session.id_token));
-                self.fetch(req, |res| {
-                    NetMsg::Pushed(match res {
+                self.fetch(req, move |res| {
+                    NetMsg::Pushed(gen, match res {
                         Err(e) => Err(PushErr::Other(e)),
                         // 前提が崩れた(ほかの端末が先に書いた・もうある)
                         Ok(r) if r.status == 409 || (r.status == 400 && r.text().unwrap_or("").contains("FAILED_PRECONDITION")) => Err(PushErr::Conflict),
