@@ -79,7 +79,7 @@ pub fn hma(src: &[f64], n: usize) -> Vec<f64> {
     let n = n.max(2);
     let (a, b) = (wma(src, n / 2), wma(src, n));
     let d: Vec<f64> = a.iter().zip(&b).map(|(x, y)| 2.0 * x - y).collect();
-    wma_skipnan(&d, (n as f64).sqrt().round() as usize)
+    wma_skipnan(&d, (n as f64).sqrt().floor() as usize)
 }
 
 /// 先頭の NaN を飛ばして WMA を取る

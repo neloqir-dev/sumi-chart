@@ -554,11 +554,12 @@ impl Val {
 struct Site {
     a: Vec<f64>,
     b: Vec<f64>,
-    out: Vec<f64>,
     acc: f64,
     acc2: f64,
     cnt: usize,
     flag: bool,
+    /// 直前に計算した値。if の中などで足が飛んでも、続きから計算できるように持つ
+    last: Option<f64>,
     sub: Vec<Site>,
 }
 
@@ -623,8 +624,8 @@ impl Site {
         rec(&mut self.b, at, x);
         win(&self.b, at.i, n).map(|w| w.iter().copied().fold(f64::MAX, f64::min)).unwrap_or(NAN)
     }
-    fn ema(&mut self, at: At, x: f64, n: usize, alpha: f64) -> f64 {
-        let prev = Self::prev(&self.out, at, 1);
+    fn ema(&mut self, _at: At, x: f64, n: usize, alpha: f64) -> f64 {
+        let prev = self.last.unwrap_or(NAN);
         let v = if x.is_nan() {
             prev
         } else if prev.is_nan() {
@@ -634,7 +635,9 @@ impl Site {
         } else {
             alpha * x + (1.0 - alpha) * prev
         };
-        rec(&mut self.out, at, v);
+        if !v.is_nan() {
+            self.last = Some(v);
+        }
         v
     }
     fn ema_n(&mut self, at: At, x: f64, n: usize) -> f64 {
@@ -759,7 +762,30 @@ impl Backtest {
     }
 }
 
-/// 売買の帳簿。注文は「出した次の足の始値」で約定する。逆指値・指値の手じまいは、足の高値・安値が届いたら約定。
+/// 建てる注文。stop も limit も無ければ成行(次の足の始値)
+struct Entry {
+    id: String,
+    long: bool,
+    qty: Option<f64>,
+    stop: Option<f64>,
+    limit: Option<f64>,
+    /// 出した足の番号
+    at: usize,
+}
+
+/// strategy.exit の決まり。from が空なら、どの建玉にも効く
+struct ExitRule {
+    id: String,
+    from: String,
+    stop: Option<f64>,
+    limit: Option<f64>,
+    /// 最後に出された足の番号
+    at: usize,
+    /// いまの建玉に効いているか(まだ約定していない注文のための決まりは false)
+    live: bool,
+}
+
+/// 売買の帳簿。成行は「出した次の足の始値」で約定する。逆指値・指値は、足の高値・安値が届いたら約定。
 /// 同じ足で両方に届いた場合は、不利な側(逆指値)を先に約定させる。
 struct Strat {
     initial: f64,
@@ -771,13 +797,14 @@ struct Strat {
     overlay: bool,
     pos: f64,
     avg: f64,
+    /// いまの建玉を作った注文の名前
+    pos_id: String,
     entry_i: usize,
     entry_t: i64,
     realized: f64,
-    pend_entry: Option<(bool, Option<f64>)>,
+    orders: Vec<Entry>,
+    exits: Vec<ExitRule>,
     pend_close: bool,
-    exit_stop: Option<f64>,
-    exit_limit: Option<f64>,
     trades: Vec<Trade>,
     equity: Vec<f64>,
 }
@@ -793,13 +820,32 @@ impl Strat {
         if !open {
             self.realized += pnl;
             self.pos = 0.0;
-            self.exit_stop = None;
-            self.exit_limit = None;
+            for x in &mut self.exits {
+                x.live = false;
+            }
+            self.drop_exits();
         }
     }
 
-    fn open(&mut self, long: bool, qty: Option<f64>, price: f64, i: usize, t: i64) {
-        let q = qty.unwrap_or(match self.qty_type {
+    /// 効いている建玉も、待っている注文も無い決まりを捨てる。
+    /// 注文より前に出された決まりは、前の建玉のものなので残さない
+    fn drop_exits(&mut self) {
+        let orders = &self.orders;
+        self.exits.retain(|x| x.live || orders.iter().any(|o| (x.from.is_empty() || x.from == o.id) && x.at >= o.at));
+    }
+
+    /// 注文を約定させる。反対向きの建玉があれば、先に手じまう
+    fn fill(&mut self, o: Entry, price: f64, i: usize, t: i64) {
+        if self.pos != 0.0 && (self.pos > 0.0) == o.long {
+            return;
+        }
+        // この注文のための決まりを、手じまいで消える前に取り分ける
+        let mut mine: Vec<ExitRule> = Vec::new();
+        for x in std::mem::take(&mut self.exits) {
+            if (x.from.is_empty() || x.from == o.id) && x.at >= o.at { mine.push(x) } else { self.exits.push(x) }
+        }
+        self.close(price, i, t, false);
+        let q = o.qty.unwrap_or(match self.qty_type {
             0 => self.realized * self.qty_val / 100.0 / price,
             1 => self.qty_val,
             _ => self.qty_val / price,
@@ -807,10 +853,15 @@ impl Strat {
         if !(q > 0.0) || !q.is_finite() {
             return;
         }
-        self.pos = if long { q } else { -q };
+        self.pos = if o.long { q } else { -q };
         self.avg = price;
+        self.pos_id = o.id;
         self.entry_i = i;
         self.entry_t = t;
+        for mut x in mine {
+            x.live = true;
+            self.exits.push(x);
+        }
     }
 
     /// 足の計算の前に、前の足までに出ていた注文を約定させる
@@ -818,25 +869,40 @@ impl Strat {
         if std::mem::take(&mut self.pend_close) {
             self.close(b.o, i, b.t, false);
         }
-        if let Some((long, qty)) = self.pend_entry.take() {
-            if self.pos != 0.0 && (self.pos > 0.0) != long {
-                self.close(b.o, i, b.t, false);
-            }
-            if self.pos == 0.0 {
-                self.open(long, qty, b.o, i, b.t);
+        // 始値で約定するもの(成行と、始値ですでに届いている逆指値・指値)が先。残りは足の途中で届いたら約定
+        for at_open in [true, false] {
+            let mut k = 0;
+            while k < self.orders.len() {
+                let o = &self.orders[k];
+                let price = match (o.stop, o.limit) {
+                    (None, None) => Some(b.o),
+                    (Some(s), _) if at_open => Some(b.o).filter(|_| if o.long { b.o >= s } else { b.o <= s }),
+                    (_, Some(l)) if at_open => Some(b.o).filter(|_| if o.long { b.o <= l } else { b.o >= l }),
+                    (Some(s), _) => Some(s).filter(|_| if o.long { b.h >= s } else { b.l <= s }),
+                    (_, Some(l)) => Some(l).filter(|_| if o.long { b.l <= l } else { b.h >= l }),
+                };
+                match price {
+                    Some(px) => {
+                        let o = self.orders.remove(k);
+                        self.fill(o, px, i, b.t);
+                    }
+                    None => k += 1,
+                }
             }
         }
-        if self.pos > 0.0 {
-            if let Some(s) = self.exit_stop.filter(|s| b.l <= *s) {
-                self.close(b.o.min(s), i, b.t, false);
-            } else if let Some(l) = self.exit_limit.filter(|l| b.h >= *l) {
-                self.close(b.o.max(l), i, b.t, false);
-            }
-        } else if self.pos < 0.0 {
-            if let Some(s) = self.exit_stop.filter(|s| b.h >= *s) {
-                self.close(b.o.max(s), i, b.t, false);
-            } else if let Some(l) = self.exit_limit.filter(|l| b.l <= *l) {
-                self.close(b.o.min(l), i, b.t, false);
+        self.drop_exits();
+        if self.pos != 0.0 {
+            let long = self.pos > 0.0;
+            let live = || self.exits.iter().filter(|x| x.live);
+            // 届いたもののうち、先に当たるもの(買いなら一番高い逆指値・一番安い指値)
+            let stop = live().filter_map(|x| x.stop).filter(|s| if long { b.l <= *s } else { b.h >= *s }).reduce(|x, y| if long { x.max(y) } else { x.min(y) });
+            let limit = live().filter_map(|x| x.limit).filter(|l| if long { b.h >= *l } else { b.l <= *l }).reduce(|x, y| if long { x.min(y) } else { x.max(y) });
+            // 足の途中で建てた場合は、始値ではなく建値より良くはならない
+            let from = if self.entry_i == i { self.avg } else { b.o };
+            if let Some(s) = stop {
+                self.close(if long { from.min(s) } else { from.max(s) }, i, b.t, false);
+            } else if let Some(l) = limit {
+                self.close(if long { from.max(l) } else { from.min(l) }, i, b.t, false);
             }
         }
     }
@@ -917,6 +983,20 @@ impl Args {
             Some(v) if !v.is_na() => v.num(),
             _ => d,
         }
+    }
+    /// 対応していない指定が書かれていたら、黙って無視せずに知らせる(値が「効果なし」と同じなら通す)
+    fn reject(&self, func: &str, keys: &[(usize, &str, f64)]) -> Result<(), String> {
+        for (idx, name, neutral) in keys {
+            let used = match self.get(*idx, name) {
+                None | Some(Val::Na) => false,
+                Some(Val::Str(s)) => !s.is_empty(),
+                Some(v) => !v.num().is_nan() && v.num() != *neutral,
+            };
+            if used {
+                return Err(format!("{func}() の {name} にはまだ対応していません。この指定を消すと動きます"));
+            }
+        }
+        Ok(())
     }
     fn len(&self, idx: usize, name: &str) -> usize {
         let n = self.num(idx, name);
@@ -1070,13 +1150,14 @@ impl<'a> Interp<'a> {
             }
             Expr::Binary(op, l, r) => {
                 let a = self.eval(l)?;
+                // and / or も両方を計算する。片方を飛ばすと、ta.rsi などの続きの計算に穴があく
+                let b = self.eval(r)?;
                 if *op == "and" {
-                    return Ok(Val::Bool(a.truthy() && self.eval(r)?.truthy()));
+                    return Ok(Val::Bool(a.truthy() && b.truthy()));
                 }
                 if *op == "or" {
-                    return Ok(Val::Bool(a.truthy() || self.eval(r)?.truthy()));
+                    return Ok(Val::Bool(a.truthy() || b.truthy()));
                 }
-                let b = self.eval(r)?;
                 if let (Val::Str(x), Val::Str(y), "+") = (&a, &b, *op) {
                     return Ok(Val::Str(format!("{x}{y}")));
                 }
@@ -1185,8 +1266,14 @@ impl<'a> Interp<'a> {
             "sin" => return n(a.num(0, "angle").sin()),
             "cos" => return n(a.num(0, "angle").cos()),
             "tan" => return n(a.num(0, "angle").tan()),
-            "max" => return n(a.pos.iter().map(|v| v.num()).fold(f64::MIN, f64::max)),
-            "min" => return n(a.pos.iter().map(|v| v.num()).fold(f64::MAX, f64::min)),
+            "max" | "min" => {
+                // どれかが「値なし」なら、結果も「値なし」
+                let v: Vec<f64> = a.pos.iter().chain(a.named.iter().map(|(_, v)| v)).map(|v| v.num()).collect();
+                if v.is_empty() || v.iter().any(|x| x.is_nan()) {
+                    return n(NAN);
+                }
+                return n(v.into_iter().reduce(|x, y| if name == "max" { x.max(y) } else { x.min(y) }).unwrap_or(NAN));
+            }
             "avg" => return n(a.pos.iter().map(|v| v.num()).sum::<f64>() / a.pos.len().max(1) as f64),
             "na" => return Ok(Val::Bool(a.get(0, "x").map(|v| v.is_na()).unwrap_or(true))),
             "nz" => {
@@ -1342,7 +1429,16 @@ impl<'a> Interp<'a> {
                     };
                     let qty_val = a.num_or(99, "default_qty_value", if qty_type == 0 { 100.0 } else { 1.0 });
                     let comm = a.num_or(99, "commission_value", 0.0) / 100.0;
-                    self.strat = Some(Strat { initial, qty_type, qty_val, comm, overlay, pos: 0.0, avg: 0.0, entry_i: 0, entry_t: 0, realized: initial, pend_entry: None, pend_close: false, exit_stop: None, exit_limit: None, trades: Vec::new(), equity: Vec::new() });
+                    self.strat = Some(Strat { initial, qty_type, qty_val, comm, overlay, pos: 0.0, avg: 0.0, entry_i: 0, entry_t: 0, realized: initial, pos_id: String::new(), orders: Vec::new(), exits: Vec::new(), pend_close: false, trades: Vec::new(), equity: Vec::new() });
+                }
+                a.reject(full, &[(99, "slippage", 0.0)])?;
+                if a.num_or(99, "pyramiding", 0.0) > 1.0 {
+                    return Err("pyramiding(積み増し)にはまだ対応していません。この指定を消すと動きます".into());
+                }
+                for k in ["process_orders_on_close", "calc_on_order_fills", "use_bar_magnifier"] {
+                    if a.get(99, k).is_some_and(|v| v.truthy()) {
+                        return Err(format!("strategy() の {k} にはまだ対応していません。この指定を消すと動きます"));
+                    }
                 }
                 return Ok(Val::Na);
             }
@@ -1353,29 +1449,51 @@ impl<'a> Interp<'a> {
                 if !a.get(99, "when").map(|v| v.truthy()).unwrap_or(true) {
                     return Ok(Val::Na);
                 }
+                let pick = |v: f64| Some(v).filter(|x| x.is_finite());
                 match full {
                     "strategy.entry" | "strategy.order" => {
+                        a.reject(full, &[(5, "oca_name", NAN)])?;
+                        let oid = a.str(0, "id").unwrap_or_default();
                         let long = a.str(1, "direction").as_deref() != Some("short");
                         let qty = a.get(2, "qty").filter(|v| !v.is_na()).map(|v| v.num());
+                        let (want_limit, want_stop) = (a.get(3, "limit").is_some(), a.get(4, "stop").is_some());
+                        let (limit, stop) = (pick(a.num(3, "limit")), pick(a.num(4, "stop")));
+                        if limit.is_some() && stop.is_some() {
+                            return Err(format!("{full}() で limit と stop を同時に使う注文にはまだ対応していません"));
+                        }
+                        // 同じ名前の注文は、新しいもので置き換える
+                        st.orders.retain(|o| o.id != oid);
+                        // 値がまだ決まっていない逆指値・指値を、成行にしてしまわない
+                        let ready = !(want_limit || want_stop) || limit.is_some() || stop.is_some();
                         // すでに同じ向きで持っているときは積み増さない
-                        if st.pos == 0.0 || (st.pos > 0.0) != long {
-                            st.pend_entry = Some((long, qty));
+                        if ready && (st.pos == 0.0 || (st.pos > 0.0) != long) {
+                            st.orders.push(Entry { id: oid, long, qty, stop, limit, at: i });
                         }
                     }
                     "strategy.close" | "strategy.close_all" => {
-                        if st.pos != 0.0 {
+                        a.reject(full, &[(99, "qty", NAN), (99, "qty_percent", 100.0)])?;
+                        let all = full == "strategy.close_all";
+                        if st.pos != 0.0 && (all || a.str(0, "id").is_none_or(|x| x == st.pos_id)) {
                             st.pend_close = true;
                         }
-                        st.pend_entry = None;
                     }
                     "strategy.exit" => {
-                        if st.pos != 0.0 || st.pend_entry.is_some() {
-                            let pick = |v: f64| Some(v).filter(|x| x.is_finite());
-                            st.exit_limit = pick(a.num(5, "limit"));
-                            st.exit_stop = pick(a.num(7, "stop"));
+                        a.reject(full, &[(2, "qty", NAN), (3, "qty_percent", 100.0), (4, "profit", NAN), (6, "loss", NAN), (8, "trail_price", NAN), (9, "trail_points", NAN), (10, "trail_offset", NAN)])?;
+                        let (xid, from) = (a.str(0, "id").unwrap_or_default(), a.str(1, "from_entry").unwrap_or_default());
+                        let hit = |id: &str| from.is_empty() || from == id;
+                        let live = st.pos != 0.0 && hit(&st.pos_id);
+                        let waiting = st.orders.iter().any(|o| hit(&o.id));
+                        st.exits.retain(|x| !(x.id == xid && x.from == from));
+                        let (limit, stop) = (pick(a.num(5, "limit")), pick(a.num(7, "stop")));
+                        if (live || waiting) && (limit.is_some() || stop.is_some()) {
+                            st.exits.push(ExitRule { id: xid, from, stop, limit, at: i, live });
                         }
                     }
-                    _ => st.pend_entry = None,
+                    "strategy.cancel" => {
+                        let oid = a.str(0, "id").unwrap_or_default();
+                        st.orders.retain(|o| o.id != oid);
+                    }
+                    _ => st.orders.clear(),
                 }
                 return Ok(Val::Na);
             }
@@ -1406,10 +1524,19 @@ impl<'a> Interp<'a> {
                 "hma" => {
                     let (x, len) = (a.num(0, "source"), a.len(1, "length").max(2));
                     let d = 2.0 * s.sub(0).wma(at, x, len / 2) - s.sub(1).wma(at, x, len);
-                    Val::Num(s.sub(2).wma(at, d, (len as f64).sqrt().round() as usize))
+                    Val::Num(s.sub(2).wma(at, d, (len as f64).sqrt().floor() as usize))
                 }
                 "sum" => Val::Num(s.sum(at, a.num(0, "source"), a.len(1, "length"))),
-                "stdev" | "dev" => Val::Num(s.stdev(at, a.num(0, "source"), a.len(1, "length"))),
+                "dev" => {
+                    // 平均からの離れ方(絶対値)の平均。標準偏差ではない
+                    let len = a.len(1, "length");
+                    rec(&mut s.a, at, a.num(0, "source"));
+                    Val::Num(win(&s.a, i, len).map(|w| {
+                        let m = w.iter().sum::<f64>() / len as f64;
+                        w.iter().map(|x| (x - m).abs()).sum::<f64>() / len as f64
+                    }).unwrap_or(NAN))
+                }
+                "stdev" => Val::Num(s.stdev(at, a.num(0, "source"), a.len(1, "length"))),
                 "variance" => Val::Num(s.stdev(at, a.num(0, "source"), a.len(1, "length")).powi(2)),
                 "highest" | "lowest" => {
                     // highest(length) は高値、lowest(length) は安値を見る
@@ -1484,14 +1611,12 @@ impl<'a> Interp<'a> {
                     Val::Num(if s.flag { s.cnt as f64 } else { NAN })
                 }
                 "valuewhen" => {
-                    if !s.flag {
-                        s.acc = NAN;
-                        s.flag = true;
-                    }
+                    // 条件が成り立ったときの値をためて、occurrence 回前のものを返す
                     if a.get(0, "condition").is_some_and(|v| v.truthy()) {
-                        s.acc = a.num(1, "source");
+                        s.a.push(a.num(1, "source"));
                     }
-                    Val::Num(s.acc)
+                    let back = a.num_or(2, "occurrence", 0.0).max(0.0) as usize;
+                    Val::Num(s.a.len().checked_sub(back + 1).map(|k| s.a[k]).unwrap_or(NAN))
                 }
                 "macd" => {
                     let x = a.num(0, "source");
@@ -1930,6 +2055,76 @@ mod tests {
         assert!(bt2.trades[0].long && !bt2.trades[0].open && bt2.trades[0].exit == 12.0);
         assert!(!bt2.trades[1].long && bt2.trades[1].open);
         assert!(compile("strategy.entry(\"L\", strategy.long)").unwrap().run(&bars, &[]).is_err());
+    }
+
+    fn held(src: &str, n: usize) -> Vec<(bool, usize, usize)> {
+        let b: Vec<Bar> = (0..n).map(|i| {
+            let c = 100.0 + (i as f64 * 0.1).sin() * 10.0;
+            Bar { t: i as i64 * 3_600_000, o: c - 0.2, h: c + 0.6, l: c - 0.7, c, v: 10.0 }
+        }).collect();
+        compile(src).unwrap().run(&b, &[]).unwrap().backtest.unwrap().trades.iter().map(|t| (t.long, t.entry_i, t.exit_i)).collect()
+    }
+    const CROSS: &str = "strategy(\"x\")\nf = ta.sma(close, 5)\ns = ta.sma(close, 20)\nup = ta.crossover(f, s)\ndn = ta.crossunder(f, s)\n";
+
+    #[test]
+    fn exits_belong_to_their_entry() {
+        let plain = held(&format!("{CROSS}if up\n    strategy.entry(\"L\", strategy.long)\nif dn\n    strategy.entry(\"S\", strategy.short)\n"), 300);
+        // 遠くの損切りは当たらない。買い用と売り用が互いを上書きすると、1本で閉じてしまう
+        let far = held(&format!("{CROSS}if up\n    strategy.entry(\"L\", strategy.long)\nif dn\n    strategy.entry(\"S\", strategy.short)\nstrategy.exit(\"XL\", \"L\", stop=close-50)\nstrategy.exit(\"XS\", \"S\", stop=close+50)\n"), 300);
+        assert!(plain.len() > 5);
+        assert_eq!(plain, far);
+        // 反転と同じ足で出した損切りも、新しい建玉に効く(必ず当たる値なので、建てた足で閉じる)
+        let hit = held(&format!("{CROSS}if up\n    strategy.entry(\"L\", strategy.long)\n    strategy.exit(\"XL\", \"L\", stop=close+5)\nif dn\n    strategy.entry(\"S\", strategy.short)\n"), 300);
+        let longs: Vec<_> = hit.iter().filter(|t| t.0).collect();
+        assert!(!longs.is_empty() && longs.iter().all(|t| t.1 == t.2), "{longs:?}");
+        // 名前の無い決まりが、次の反対向きの建玉に残らない
+        let stale = held(&format!("{CROSS}if up\n    strategy.entry(\"L\", strategy.long)\n    strategy.exit(\"X\", stop=close-50)\nif dn\n    strategy.entry(\"S\", strategy.short)\n"), 300);
+        assert_eq!(plain, stale);
+        // 別の名前の close は、いまの建玉を閉じない
+        let other = held(&format!("{CROSS}if up\n    strategy.entry(\"L\", strategy.long)\nif dn\n    strategy.entry(\"S\", strategy.short)\nif up\n    strategy.close(\"S\")\n"), 300);
+        assert_eq!(plain, other);
+    }
+
+    #[test]
+    fn stop_and_limit_entries() {
+        let mk = |t: i64, o: f64, h: f64, l: f64, c: f64| Bar { t, o, h, l, c, v: 1.0 };
+        let bars = vec![mk(0, 10.0, 10.0, 10.0, 10.0), mk(1, 10.0, 11.0, 9.5, 10.0), mk(2, 10.0, 13.0, 10.0, 12.5), mk(3, 12.0, 12.0, 11.0, 11.0), mk(4, 8.0, 9.0, 7.0, 8.0)];
+        let run = |src: &str| compile(&format!("strategy(\"t\", default_qty_type=strategy.fixed, default_qty_value=1)\n{src}")).unwrap().run(&bars, &[]).unwrap().backtest.unwrap().trades;
+        let t = run("if bar_index == 0\n    strategy.entry(\"L\", strategy.long, stop=12)\n");
+        assert_eq!((t.len(), t[0].entry_i, t[0].entry), (1, 2, 12.0));
+        // 届かなければ約定しない
+        assert!(run("if bar_index == 0\n    strategy.entry(\"L\", strategy.long, stop=99)\n").is_empty());
+        // 値が決まっていない逆指値は、成行にならない
+        assert!(run("strategy.entry(\"L\", strategy.long, stop=na)\n").is_empty());
+        // 指値は、窓を開けて下に始まれば始値で約定する
+        let t = run("if bar_index == 2\n    strategy.entry(\"L\", strategy.long, limit=9)\n");
+        assert_eq!((t[0].entry_i, t[0].entry), (4, 8.0));
+        // 取り消した注文は約定しない
+        assert!(run("if bar_index == 0\n    strategy.entry(\"L\", strategy.long, stop=12)\nif bar_index == 1\n    strategy.cancel(\"L\")\n").is_empty());
+    }
+
+    #[test]
+    fn unsupported_options_are_reported() {
+        let b = bars(5);
+        for src in ["strategy(\"t\", slippage=2)", "strategy(\"t\", pyramiding=3)", "strategy(\"t\")\nstrategy.exit(\"x\", \"L\", trail_points=10)", "strategy(\"t\")\nstrategy.exit(\"x\", \"L\", qty_percent=50)", "strategy(\"t\")\nstrategy.exit(\"x\", \"L\", loss=50)"] {
+            assert!(compile(src).unwrap().run(&b, &[]).is_err(), "{src}");
+        }
+        compile("strategy(\"t\", pyramiding=0, slippage=0)\nstrategy.exit(\"x\", \"L\", qty_percent=100, stop=1)").unwrap().run(&b, &[]).unwrap();
+    }
+
+    #[test]
+    fn stateful_calls_never_skip_bars() {
+        let b = bars(300);
+        let src = "indicator(\"t\")\nr = ta.rsi(close, 14)\nplot(close > 105 and r > 50 ? 1 : 0)\nplot(close > 105 and ta.rsi(close, 14) > 50 ? 1 : 0)\nplot(math.max(ta.sma(close, 20), ta.sma(close, 50)))\nplot(ta.valuewhen(bar_index % 10 == 0, bar_index, 1))\nplot(ta.dev(close, 4))\ne = na\nif bar_index % 2 == 0\n    e := ta.ema(close, 5)\nplot(e)";
+        let p = compile(src).unwrap().run(&b, &[]).unwrap().output.plots;
+        assert!(p[0].values.contains(&1.0));
+        close_enough(&p[0].values, &p[1].values);
+        assert!(p[2].values[..49].iter().all(|v| v.is_nan()) && p[2].values[49].is_finite());
+        assert_eq!(p[3].values[25], 10.0);
+        let w: Vec<f64> = b[6..10].iter().map(|x| x.c).collect();
+        let m = w.iter().sum::<f64>() / 4.0;
+        assert!((p[4].values[9] - w.iter().map(|x| (x - m).abs()).sum::<f64>() / 4.0).abs() < 1e-9);
+        assert!(p[5].values[200].is_finite());
     }
 
     #[test]
