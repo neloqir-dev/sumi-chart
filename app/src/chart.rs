@@ -118,6 +118,35 @@ pub struct Cx<'a> {
     pub lock: bool,
     pub hide_draw: bool,
     pub hide_legend: bool,
+    /// ポジションの描画に、pips とロット数を添えるための計算のもと
+    pub sizer: Option<&'a Sizer>,
+}
+
+/// 銘柄ごとの、pips とロット数の計算のもと
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Sizer {
+    /// 1 pip の値幅(決まりが無ければ 0)
+    pub pip: f64,
+    /// 値段が 1 動いたときの、1ロットあたりの損益(口座の通貨)。換算できないあいだは None
+    pub per_unit: Option<f64>,
+    pub step: f64,
+    /// 許せる損失(口座の通貨)。決めていなければ None
+    pub risk: Option<f64>,
+    pub unit: String,
+}
+
+impl Sizer {
+    /// 値幅を pips の文字にする(決まりの無い銘柄では空)
+    fn pips(&self, dist: f64) -> String {
+        if self.pip > 0.0 { format!("  {:.1} pips", dist.abs() / self.pip) } else { String::new() }
+    }
+
+    /// 損切りまでの値幅に合うロット数の文字
+    fn lots(&self, dist: f64) -> Option<String> {
+        let n = sumi_core::lot::lots_for(self.risk?, dist.abs() * self.per_unit?, self.step)?;
+        let min = || format!("{} {}", crate::model::fmt_qty(self.step, self.step), self.unit);
+        Some(if n > 0.0 { format!("{} {}", crate::model::fmt_qty(n, self.step), self.unit) } else { format!("{} {}", min(), t("でも損失の枠をこえます", "already exceeds your risk")) })
+    }
 }
 
 #[derive(Default)]
@@ -1299,7 +1328,7 @@ impl Pane {
                 if d.hide_tf.contains(&tf) {
                     mp.multiply_opacity(0.35);
                 }
-                paint_drawing(&mp, d, &sp, main, &ym, &th, sel_here == Some(k), bars, tf_ms);
+                paint_drawing(&mp, d, &sp, main, &ym, &th, sel_here == Some(k), bars, tf_ms, cx.sizer);
             }
         }
         if tool != Tool::Cursor && !cx.pending.is_empty() {
@@ -1309,7 +1338,7 @@ impl Pane {
             }
             let d = Drawing::new(cx.presets, cx.draw_color, self.cfg.tf, tool, pts, String::new());
             let sp = screen_of(&d);
-            paint_drawing(&mp, &d, &sp, main, &ym, &th, true, bars, tf_ms);
+            paint_drawing(&mp, &d, &sp, main, &ym, &th, true, bars, tf_ms, cx.sizer);
         }
 
         // ── 軸 ──
@@ -1844,7 +1873,7 @@ fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, dash: Dash, xm: &XMap, ym: &YMap, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &YMap, th: &Theme, selected: bool, bars: &[Bar], tf_ms: i64) {
+fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &YMap, th: &Theme, selected: bool, bars: &[Bar], tf_ms: i64, sizer: Option<&Sizer>) {
     if sp.is_empty() {
         return;
     }
@@ -1909,13 +1938,21 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
             let side = if tg >= e { t("買い", "Long") } else { t("売り", "Short") };
             let lab = |y: f32, above: bool, txt: String, bg: Color32| {
                 let g = p.layout_no_wrap(txt, small(), Color32::WHITE);
-                let pos = pos2(x0 + 4.0, if above { y - g.size().y - 5.0 } else { y + 4.0 });
+                // 右にはみ出すなら、左へずらして全部見せる(画面の外にある描画は、そのまま)
+                let x = if x0 < main.right() { (x0 + 4.0).min(main.right() - g.size().x - 6.0).max(x0.min(main.left() + 6.0)) } else { x0 + 4.0 };
+                let pos = pos2(x, if above { y - g.size().y - 5.0 } else { y + 4.0 });
                 p.rect_filled(Rect::from_min_size(pos - vec2(4.0, 1.0), g.size() + vec2(8.0, 3.0)), 2.0, bg);
                 p.galley(pos, g, Color32::WHITE);
             };
-            lab(yt, yt < ye, format!("{} {}  ({:+.2}%)", t("利確", "Target"), fmt_price(tg), 100.0 * (tg - e) / e), win);
-            lab(ys, ys < ye, format!("{} {}  ({:+.2}%)", t("損切り", "Stop"), fmt_price(st), 100.0 * (st - e) / e), lose);
+            let pips = |v: f64| sizer.map(|s| s.pips(v)).unwrap_or_default();
+            lab(yt, yt < ye, format!("{} {}  ({:+.2}%){}", t("利確", "Target"), fmt_price(tg), 100.0 * (tg - e) / e, pips(tg - e)), win);
+            lab(ys, ys < ye, format!("{} {}  ({:+.2}%){}", t("損切り", "Stop"), fmt_price(st), 100.0 * (st - e) / e, pips(st - e)), lose);
             p.text(pos2(x1 - 4.0, ye - 3.0), Align2::RIGHT_BOTTOM, format!("{side} {}   {} {rr:.2}", fmt_price(e), t("損益比", "R/R")), small(), th.text);
+            // ロット数は、損切りの側に書く(損切りが上なら建値の文字のさらに上、下なら建値の線の下)
+            if let Some(s) = sizer.and_then(|s| s.lots(e - st)) {
+                let (y, al) = if ys < ye { (ye - 18.0, Align2::RIGHT_BOTTOM) } else { (ye + 3.0, Align2::RIGHT_TOP) };
+                p.text(pos2(x1 - 4.0, y), al, s, small(), th.text);
+            }
             if selected {
                 for q in sp {
                     p.circle_filled(*q, 4.5, th.bg);
@@ -2052,7 +2089,7 @@ mod tests {
         let mut ind = IndCfg::new(1, IndKind::Builtin("rsi".into()), vec![14.0, 0.0]);
         let (mut tool, mut pending, mut dr, mut sel, mut al, mut comp, mut out, mut gl) = (Tool::Cursor, vec![], HashMap::new(), None, vec![], HashMap::new(), None, vec![]);
         let (presets, feeds) = (Presets::new(), HashMap::new());
-        let mut cx = Cx { th: Theme::new(crate::theme::ThemeKind::Sumi, true), tz_min: 0, tool: &mut tool, pending: &mut pending, drawings: &mut dr, selected: &mut sel, alerts: &mut al, scripts: &[], compiled: &mut comp, cross_in: None, cross_out: &mut out, magnet: false, now_ms: 0, active: true, multi: false, draw_color: [255; 4], presets: &presets, reveal: false, global: &mut gl, replay_end: None, pop: false, can_replay: false, feeds: &feeds, keep_tool: false, lock: false, hide_draw: false, hide_legend: false };
+        let mut cx = Cx { th: Theme::new(crate::theme::ThemeKind::Sumi, true), tz_min: 0, tool: &mut tool, pending: &mut pending, drawings: &mut dr, selected: &mut sel, alerts: &mut al, scripts: &[], compiled: &mut comp, cross_in: None, cross_out: &mut out, magnet: false, now_ms: 0, active: true, multi: false, draw_color: [255; 4], presets: &presets, reveal: false, global: &mut gl, replay_end: None, pop: false, can_replay: false, feeds: &feeds, keep_tool: false, lock: false, hide_draw: false, hide_legend: false, sizer: None };
         let plain = Pane::compute(&ind, &bars, None, &mut cx, 0);
         assert_eq!((plain.levels.len(), plain.out.hlines.len()), (3, 3));
         slot(&mut ind.look.levels, 1).hide = true;

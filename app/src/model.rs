@@ -410,8 +410,12 @@ pub fn fmt_price(v: f64) -> String {
     } else {
         2
     };
-    let s = format!("{v:.d$}");
-    let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
+    group(&format!("{v:.d$}"))
+}
+
+/// 整数の部分に、3桁ごとの「,」を入れる
+pub fn group(s: &str) -> String {
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
     let neg = int.starts_with('-');
     let digits: Vec<char> = int.trim_start_matches('-').chars().collect();
     let mut out = String::new();
@@ -422,6 +426,11 @@ pub fn fmt_price(v: f64) -> String {
         out.push(*c);
     }
     format!("{}{}{}{}", if neg { "-" } else { "" }, out, if frac.is_empty() { "" } else { "." }, frac)
+}
+
+/// 数量を、刻みの桁までで書く
+pub fn fmt_qty(v: f64, step: f64) -> String {
+    group(&format!("{:.*}", sumi_core::lot::digits(step), v))
 }
 
 pub fn fmt_compact(v: f64) -> String {

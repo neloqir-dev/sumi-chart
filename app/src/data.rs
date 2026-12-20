@@ -120,9 +120,7 @@ impl Tf {
     }
 }
 
-const FIAT: [&str; 20] = [
-    "USD", "JPY", "EUR", "GBP", "AUD", "NZD", "CAD", "CHF", "CNY", "CNH", "HKD", "SGD", "MXN", "ZAR", "TRY", "KRW", "SEK", "NOK", "INR", "THB",
-];
+use sumi_core::lot::FIAT;
 const ALIAS: [(&str, &str); 12] = [
     ("NIKKEI", "^N225"),
     ("N225", "^N225"),

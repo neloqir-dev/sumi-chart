@@ -20,7 +20,7 @@ pub(super) fn half(ctx: &egui::Context, win: egui::Window, w: f32, add: impl FnO
     });
 }
 
-fn note(ui: &mut Ui, th: &Theme, s: &str) {
+pub(super) fn note(ui: &mut Ui, th: &Theme, s: &str) {
     ui.label(egui::RichText::new(s).color(th.dim).size(11.5));
 }
 
@@ -367,7 +367,7 @@ fn fib_levels(ui: &mut Ui, th: &Theme, d: &mut Drawing) {
 
 impl App {
     /// 選んだ描画を見ている足(別ウィンドウなら、そのチャートの足)
-    fn sel_tf(&self, sym: &str) -> Tf {
+    pub(super) fn sel_tf(&self, sym: &str) -> Tf {
         if let Some((_, p, _)) = self.sel_pop.and_then(|k| self.pops.get(k)) {
             return p.cfg.tf;
         }
@@ -422,7 +422,8 @@ impl App {
                 self.toast(format!("{}{}", d.kind.short(), t("は、次からこの設定で描きます", ": new ones will use these settings")));
             }
             self.draw_cfg = open;
-        } else {
+        } else if !((narrow || self.tiny) && self.show_lot) {
+            // (スマホでは、下半分に出るロット計算の窓と重なるので、そのあいだは出さない)
             // 右の銘柄リストにかぶらないよう、画面ではなくチャートの真ん中に出す
             let dx = if pop.is_none() && !narrow { self.chart_rect.center().x - ctx.content_rect().center().x } else { 0.0 };
             egui::Area::new(egui::Id::unique("drawprops")).anchor(Align2::CENTER_BOTTOM, [dx, -34.0]).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -442,6 +443,9 @@ impl App {
                         }
                         if ui.button(t("設定", "Settings")).on_hover_text(t("色・線の種類・出す時間足など。線のダブルクリックでも開きます", "Colors, line style, timeframes. Double-click the drawing also opens this")).clicked() {
                             self.draw_cfg = true;
+                        }
+                        if d.kind == Tool::Position && pop.is_none() && ui.selectable_label(self.show_lot, t("ロット計算", "Lot size")).clicked() {
+                            self.show_lot = !self.show_lot;
                         }
                         if ui.button(t("消す", "Delete")).clicked() {
                             delete = true;

@@ -2,6 +2,7 @@
 //! ネイティブでも WASM でも同じコードが動く。
 
 pub mod indicators;
+pub mod lot;
 pub mod script;
 pub mod ta;
 pub mod timefmt;

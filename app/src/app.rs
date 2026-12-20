@@ -1,6 +1,7 @@
 //! アプリ全体: ツールバー、描画ツール、銘柄リスト、チャートの分割表示、各種の設定窓。
 
 mod looks;
+mod lot;
 mod tools;
 
 use crate::chart::{Cx, Pane};
@@ -91,13 +92,15 @@ struct Saved {
     sync_uid: String,
     /// 初めての同期・手動の受け取りで置きかわる前の、この端末の中身(1回分だけ)
     sync_backup: String,
+    /// ロット計算の口座の設定。残高が入るので、同期では送らない
+    lot: lot::LotCfg,
 }
 
 /// 指標の設定で、別ウィンドウの画面を指すときに足す番号
 const POP: usize = 1000;
 
 /// 端末ごとに持つ項目。同期では送らないし、受け取っても上書きしない
-const LOCAL_KEYS: [&str; 21] = ["fav_bar", "fav_pos", "sync_uid", "sync_backup", "pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
+const LOCAL_KEYS: [&str; 22] = ["lot", "fav_bar", "fav_pos", "sync_uid", "sync_backup", "pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
 
 /// 新しい番号。ほかの端末と同期しても重ならないよう、時刻と乱数から作る
 fn fresh_uid(next: &mut u64) -> u64 {
@@ -183,6 +186,7 @@ impl Default for Saved {
             alert_webhook: String::new(),
             sync_uid: String::new(),
             sync_backup: String::new(),
+            lot: Default::default(),
             drawings: HashMap::new(),
             pops: Vec::new(),
             alerts: Vec::new(),
@@ -209,14 +213,14 @@ impl Default for Saved {
 
 /// 上のバーの項目
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Bar { QuickTf, Tf, Kind, Inds, Scripts, Compare, Replay, Range, Save, Undo, Layout, Settings, Screener, Mt5, Tester, Ai, List, Theme }
+enum Bar { QuickTf, Tf, Kind, Inds, Scripts, Compare, Replay, Range, Save, Undo, Layout, Settings, Screener, Lot, Mt5, Tester, Ai, List, Theme }
 
 impl Bar {
     /// 狭いときに残す順
-    const ORDER: [Bar; 18] = [Bar::Tf, Bar::List, Bar::Inds, Bar::Kind, Bar::Undo, Bar::QuickTf, Bar::Layout, Bar::Settings, Bar::Range, Bar::Compare, Bar::Replay, Bar::Save, Bar::Scripts, Bar::Ai, Bar::Tester, Bar::Screener, Bar::Mt5, Bar::Theme];
+    const ORDER: [Bar; 19] = [Bar::Tf, Bar::List, Bar::Inds, Bar::Kind, Bar::Undo, Bar::QuickTf, Bar::Layout, Bar::Settings, Bar::Range, Bar::Compare, Bar::Replay, Bar::Save, Bar::Scripts, Bar::Lot, Bar::Ai, Bar::Tester, Bar::Screener, Bar::Mt5, Bar::Theme];
     const LEFT: [Bar; 11] = [Bar::QuickTf, Bar::Tf, Bar::Kind, Bar::Inds, Bar::Scripts, Bar::Compare, Bar::Replay, Bar::Range, Bar::Save, Bar::Undo, Bar::Layout];
     /// 右端から
-    const RIGHT: [Bar; 7] = [Bar::Settings, Bar::Screener, Bar::Mt5, Bar::Tester, Bar::Ai, Bar::List, Bar::Theme];
+    const RIGHT: [Bar; 8] = [Bar::Settings, Bar::Screener, Bar::Lot, Bar::Mt5, Bar::Tester, Bar::Ai, Bar::List, Bar::Theme];
 }
 
 /// チャートを画像にしている途中
@@ -358,6 +362,10 @@ pub struct App {
     snap_cur: String,
     snap_next: f64,
     show_screener: bool,
+    show_lot: bool,
+    lot: lot::LotState,
+    /// ポジションの描画がある銘柄の、チャートに出すロット数の計算のもと
+    sizers: HashMap<String, crate::chart::Sizer>,
     show_bt: bool,
     show_mt5: bool,
     /// 銘柄の候補の窓が出ている場所(クリックで入力欄の焦点が外れても、候補を選べるように覚えておく)
@@ -507,6 +515,9 @@ impl App {
             snap_cur: String::new(),
             snap_next: 0.0,
             show_screener: false,
+            show_lot: false,
+            lot: Default::default(),
+            sizers: HashMap::new(),
             show_bt: false,
             show_mt5: false,
             pop_rects: HashMap::new(),
@@ -1680,6 +1691,7 @@ impl App {
             Bar::Ai => "AI".into(),
             Bar::Tester => t("検証", "Tester").into(),
             Bar::Mt5 => "MT5".into(),
+            Bar::Lot => t("ロット計算", "Lot size").into(),
             Bar::Screener => t("スクリーナー", "Screener").into(),
             Bar::Settings => t("設定", "Settings").into(),
         }
@@ -1919,12 +1931,13 @@ impl App {
                     done = true;
                 }
             }
-            Bar::Ai | Bar::Tester | Bar::Mt5 | Bar::Screener | Bar::Settings => {
+            Bar::Ai | Bar::Tester | Bar::Mt5 | Bar::Screener | Bar::Lot | Bar::Settings => {
                 let (flag, label, tip) = match b {
                     Bar::Ai => (&mut self.show_ai, "AI", t("今のチャートについて Claude に聞く", "Ask Claude about this chart")),
                     Bar::Tester => (&mut self.show_bt, t("検証", "Tester"), t("売買の決まり(ストラテジー)を過去の値動きで試す", "Backtest a strategy on past bars")),
                     Bar::Mt5 => (&mut self.show_mt5, "MT5", t("MetaTrader 5 の銘柄(FX・株・指数など)とつなぐ", "Connect MetaTrader 5 symbols (FX, stocks, indices…)")),
                     Bar::Screener => (&mut self.show_screener, t("スクリーナー", "Screener"), t("リストの銘柄を、RSIや移動平均との位置で並べ替え・絞り込み", "Sort and filter list symbols by RSI and moving averages")),
+                    Bar::Lot => (&mut self.show_lot, t("ロット計算", "Lot size"), t("許せる損失と損切りの位置から、ロット数・pips・損益を出す(注文はしません)", "Lot size, pips and P/L from your risk and stop (no orders are sent)")),
                     _ => (&mut self.show_settings, t("設定", "Settings"), t("配色・同期・アラートの通知先など", "Theme, sync, alert webhook…")),
                 };
                 if ui.selectable_label(*flag, label).on_hover_text(tip).clicked() {
@@ -1997,7 +2010,7 @@ impl App {
         if self.ind_settings.take().is_some() || std::mem::take(&mut self.draw_cfg) {
             return;
         }
-        for f in [&mut self.show_settings, &mut self.show_inds, &mut self.show_scripts, &mut self.show_ai, &mut self.show_mt5, &mut self.show_bt, &mut self.show_screener, &mut self.side_sheet] {
+        for f in [&mut self.show_settings, &mut self.show_inds, &mut self.show_scripts, &mut self.show_ai, &mut self.show_mt5, &mut self.show_bt, &mut self.show_screener, &mut self.show_lot, &mut self.side_sheet] {
             if *f {
                 *f = false;
                 return;
@@ -2517,6 +2530,7 @@ impl App {
                 hide_draw: self.s.hide_draw,
                 hide_legend: self.s.hide_legend,
                 feeds: &self.hub.feeds,
+                sizer: self.sizers.get(&key.0),
             };
             let feed = cx.feeds.get(&key);
             pane.show(ui, rect, feed, &mut cx, 1000 + k)
@@ -2609,6 +2623,7 @@ impl App {
                 hide_draw: self.s.hide_draw,
                 hide_legend: self.s.hide_legend,
                 feeds: &self.hub.feeds,
+                sizer: self.sizers.get(&key.0),
             };
             let out = self.panes[i].show(ui, rect, self.hub.feeds.get(&key), &mut cx, i);
             if let Some(tm) = cross_out {
@@ -3299,7 +3314,7 @@ impl App {
                     }
                     ui.add_space(6.0);
                     note(ui, t("同期されるもの: 画面の並び・銘柄・時間足・指標と色・銘柄リスト・描画・アラート・自作スクリプト・配色。", "Synced: layout, symbols, timeframes, indicators and colors, watchlists, drawings, alerts, scripts, theme."));
-                    note(ui, t("同期されないもの: この欄の内容と AI の APIキー(端末ごとに持ちます)。", "Not synced: this tab and the AI API key (kept per device)."));
+                    note(ui, t("同期されないもの: この欄の内容・AI の APIキー・ロット計算の残高や設定(端末ごとに持ちます)。", "Not synced: this tab, the AI API key and the lot calculator settings (kept per device)."));
                     note(ui, t("2台で同時に変えても、線・指標・リストの銘柄などは項目ごとにまとめるので、両方の変更が残ります。同じ所を違う値にした場合は、あとから送った端末の値になります。", "Changes from several devices are merged item by item (drawings, indicators, symbols), so both survive. If both change the same setting, the later push wins."));
                     if self.s.sync_backend == 1 {
                         note(ui, t("Firebase は自分のプロジェクトです。データは自分のアカウントだけが読み書きできます(Firestore のルール)。", "Firebase is your own project; only your account can read or write your data (Firestore rules)."));
@@ -4058,6 +4073,7 @@ impl eframe::App for App {
                 self.hub.ensure(&(sym.clone(), tf), now);
             }
         }
+        self.sizers_tick(now);
         if self.solo {
             self.hub.tick(now, &[]);
             egui::CentralPanel::no_frame().show(ui, |ui| self.pop_ui(ui, &th, now_ms, 0));
@@ -4070,6 +4086,7 @@ impl eframe::App for App {
         if self.shot.is_none() {
             self.replay_tick(&ctx, &th, now);
             self.screener(&ctx, &th, now);
+            self.lot_window(&ctx, &th, now);
             self.backtest(&ctx, &th);
             self.mt5_window(&ctx, &th, now);
         }
