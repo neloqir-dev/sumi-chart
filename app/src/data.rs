@@ -367,6 +367,11 @@ fn gather(bars: &[Bar], tf: Tf) -> Vec<Bar> {
     sumi_core::aggregate_by(bars, |t| tf.start(t + lead))
 }
 
+/// 値段が1つだけで、出来高も無い足か
+fn flat(b: &Bar) -> bool {
+    b.o == b.h && b.h == b.l && b.l == b.c && b.v == 0.0
+}
+
 /// Yahoo は最後に「いまの値段」だけの行を付けてくることがある。それを、いま動いている足に取り込む。
 /// tf は受け取った足の長さ、close は取引が終わる時刻(分からなければ None)
 fn fold_live(bars: &mut Vec<Bar>, tf: Tf, close: Option<i64>) {
@@ -377,7 +382,7 @@ fn fold_live(bars: &mut Vec<Bar>, tf: Tf, close: Option<i64>) {
     }
     let (p, b) = (bars[n - 2], bars[n - 1]);
     let end = tf.end(p.t);
-    let flat = b.o == b.h && b.h == b.l && b.l == b.c && b.v == 0.0;
+    let flat = flat(&b);
     let same = match tf {
         // 次の日は、夏時間の切り替わりでも 23 時間より先
         Tf::D1 => b.t - p.t < 22 * H,
@@ -933,6 +938,13 @@ fn merge(bars: &mut Vec<Bar>, b: Bar, tf: Tf) -> bool {
         changed
     };
     match bars.last_mut() {
+        // Yahoo は、動いている最中の1分足を「いまの値段」だけで返す。始値と、これまでの高値・安値を残して動かす
+        Some(last) if tf.bucket(last.t) == bucket && flat(&b) => {
+            let grown = Bar { h: last.h.max(b.c), l: last.l.min(b.c), c: b.c, ..*last };
+            let changed = !same(last, &grown);
+            *last = grown;
+            return changed;
+        }
         Some(last) if tf.bucket(last.t) == bucket => return put(last),
         Some(last) if b.t < last.t => {}
         _ => {
@@ -1050,6 +1062,24 @@ mod tests {
         assert!(parse_yahoo(&reply("1h", 0), Tf::H1).is_ok());
         // 月足は、月末でも毎回全部は取り直さない
         assert_eq!(Tf::Mo1.yahoo_update(30 * DAY * 1000, false), Some("3mo"));
+    }
+
+    #[test]
+    fn forming_minute_bar_keeps_its_open_and_wicks() {
+        let live = |t: i64, p: f64| Bar { t, o: p, h: p, l: p, c: p, v: 0.0, buy: None };
+        let mut bars = vec![live(0, 10.0)];
+        for p in [11.0, 13.0, 9.0, 12.0] {
+            assert!(merge(&mut bars, live(60_000, p), Tf::M1));
+        }
+        let b = bars[1];
+        assert_eq!((bars.len(), b.t, b.o, b.h, b.l, b.c), (2, 60_000, 11.0, 13.0, 9.0, 12.0));
+        // 確定した足が届いたら、そちらにそろえる
+        merge(&mut bars, Bar { t: 60_000, o: 10.5, h: 13.5, l: 8.5, c: 12.5, v: 7.0, buy: None }, Tf::M1);
+        let b = bars[1];
+        assert_eq!((b.o, b.h, b.l, b.c, b.v), (10.5, 13.5, 8.5, 12.5, 7.0));
+        // 次の分は、また新しい足から
+        merge(&mut bars, live(120_000, 12.6), Tf::M1);
+        assert_eq!((bars.len(), bars[2].o, bars[2].h), (3, 12.6, 12.6));
     }
 
     #[test]
