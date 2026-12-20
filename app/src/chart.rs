@@ -129,6 +129,8 @@ pub struct Sizer {
     pub pip: f64,
     /// 値段が 1 動いたときの、1ロットあたりの損益(口座の通貨)。換算できないあいだは None
     pub per_unit: Option<f64>,
+    /// スプレッド・すべり・手数料
+    pub cost: sumi_core::lot::Cost,
     pub step: f64,
     /// 許せる損失(口座の通貨)。決めていなければ None
     pub risk: Option<f64>,
@@ -141,9 +143,12 @@ impl Sizer {
         if self.pip > 0.0 { format!("  {:.1} pips", dist.abs() / self.pip) } else { String::new() }
     }
 
-    /// 損切りまでの値幅に合うロット数の文字
-    fn lots(&self, dist: f64) -> Option<String> {
-        let n = sumi_core::lot::lots_for(self.risk?, dist.abs() * self.per_unit?, self.step)?;
+    /// 損切りの位置に合うロット数の文字
+    fn lots(&self, entry: f64, stop: f64) -> Option<String> {
+        if entry == stop {
+            return None;
+        }
+        let n = sumi_core::lot::lots_for(self.risk?, self.cost.loss(entry, stop, self.per_unit?), self.step)?;
         let min = || format!("{} {}", crate::model::fmt_qty(self.step, self.step), self.unit);
         Some(if n > 0.0 { format!("{} {}", crate::model::fmt_qty(n, self.step), self.unit) } else { format!("{} {}", min(), t("でも損失の枠をこえます", "already exceeds your risk")) })
     }
@@ -1949,7 +1954,7 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
             lab(ys, ys < ye, format!("{} {}  ({:+.2}%){}", t("損切り", "Stop"), fmt_price(st), 100.0 * (st - e) / e, pips(st - e)), lose);
             p.text(pos2(x1 - 4.0, ye - 3.0), Align2::RIGHT_BOTTOM, format!("{side} {}   {} {rr:.2}", fmt_price(e), t("損益比", "R/R")), small(), th.text);
             // ロット数は、損切りの側に書く(損切りが上なら建値の文字のさらに上、下なら建値の線の下)
-            if let Some(s) = sizer.and_then(|s| s.lots(e - st)) {
+            if let Some(s) = sizer.and_then(|s| s.lots(e, st)) {
                 let (y, al) = if ys < ye { (ye - 18.0, Align2::RIGHT_BOTTOM) } else { (ye + 3.0, Align2::RIGHT_TOP) };
                 p.text(pos2(x1 - 4.0, y), al, s, small(), th.text);
             }

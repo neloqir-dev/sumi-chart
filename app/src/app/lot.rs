@@ -4,7 +4,7 @@ use super::looks::{half, note};
 use super::*;
 use crate::chart::Sizer;
 use std::collections::BTreeMap;
-use sumi_core::lot::{self, Kind, Spec, FIAT};
+use sumi_core::lot::{self, Cost, Kind, Spec, FIAT};
 use sumi_core::Bar as Candle;
 
 /// 口座の通貨に選べるもの
@@ -19,6 +19,16 @@ struct Over {
     step: Option<f64>,
     lev: Option<f64>,
     quote: Option<String>,
+    /// 手数料。株と暗号資産は片道の %、ほかは1ロットの往復の金額(口座の通貨)
+    fee: Option<f64>,
+}
+
+/// 銘柄ごとのスプレッドとすべり(値幅)。FX でも通貨の組ごとに違う
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Width {
+    spread: f64,
+    slip: f64,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -36,11 +46,12 @@ pub(super) struct LotCfg {
     off_chart: bool,
     /// 直した決まり。FX はどの通貨の組でも同じなので "FX" の1つ、ほかは銘柄ごと
     over: BTreeMap<String, Over>,
+    width: BTreeMap<String, Width>,
 }
 
 impl Default for LotCfg {
     fn default() -> Self {
-        LotCfg { ccy: "JPY".into(), balance: 0.0, fixed: false, risk_pct: 1.0, risk_amount: 0.0, by_lots: false, off_chart: false, over: BTreeMap::new() }
+        LotCfg { ccy: "JPY".into(), balance: 0.0, fixed: false, risk_pct: 1.0, risk_amount: 0.0, by_lots: false, off_chart: false, over: BTreeMap::new(), width: BTreeMap::new() }
     }
 }
 
@@ -48,6 +59,14 @@ impl LotCfg {
     fn risk(&self) -> Option<f64> {
         let r = if self.fixed { self.risk_amount } else { self.balance * self.risk_pct / 100.0 };
         (r > 0.0 && r.is_finite()).then_some(r)
+    }
+
+    fn cost(&self, sym: &str, kind: Kind) -> Cost {
+        let ok = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let w = self.width.get(sym).copied().unwrap_or_default();
+        let fee = ok(self.over.get(&over_key(kind, sym)).and_then(|o| o.fee).unwrap_or(0.0));
+        let (fee, pct) = if by_pct(kind) { (0.0, fee) } else { (fee, 0.0) };
+        Cost { spread: ok(w.spread), slip: ok(w.slip), fee, pct }
     }
 }
 
@@ -105,6 +124,11 @@ fn apply(mut s: Spec, o: Option<&Over>) -> Spec {
         }
     }
     s
+}
+
+/// 手数料を、売買した金額の % で数える種類か
+fn by_pct(k: Kind) -> bool {
+    matches!(k, Kind::Share | Kind::Coin)
 }
 
 fn base_lev(k: Kind) -> f64 {
@@ -209,7 +233,8 @@ impl App {
             let s = self.lot_spec(&sym, self.lot_bar(&sym, tf).map(|b| b.c).unwrap_or(f64::NAN));
             let risk = self.s.lot.risk().filter(|_| !self.s.lot.off_chart);
             let per_unit = if risk.is_some() { self.lot_rate(&s.quote, now).get().map(|r| r * s.contract) } else { None };
-            self.sizers.insert(sym, Sizer { pip: s.pip, per_unit, step: s.step, risk, unit: unit(&s) });
+            let sym_key = sym.clone();
+            self.sizers.insert(sym, Sizer { pip: s.pip, per_unit, cost: self.s.lot.cost(&sym_key, s.kind), step: s.step, risk, unit: unit(&s) });
         }
     }
 
@@ -270,8 +295,9 @@ impl App {
             if locked {
                 note(ui, th, t("描画が固定されているので、値段は変えられません", "Drawings are locked, so prices can't be changed"));
             }
+            let cost = self.lot_costs(ui, th, &sym, &spec);
             ui.add_space(4.0);
-            self.lot_result(ui, th, &spec, rate);
+            self.lot_result(ui, th, &spec, rate, cost);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if link.is_none() && ui.add_enabled(last.is_some() && !self.s.lock_draw, egui::Button::new(t("チャートに置く", "Put on chart"))).on_hover_text(t("この建値・損切り・利確で、ポジションの描画を作ります(注文ではありません)", "Adds a Position drawing with these prices (not an order)")).clicked() {
@@ -283,7 +309,7 @@ impl App {
                 }
             });
             self.lot_rules(ui, th, &sym, &spec);
-            note(ui, th, t("目安の計算です。スプレッド・すべり・手数料は入っていません。注文はしません。", "An estimate: spread, slippage and fees are not included. No orders are sent."));
+            note(ui, th, if cost == Cost::default() { t("目安の計算です。費用が 0 のままです。「かかる費用」に、お使いの業者の値を入れてください。注文はしません。", "An estimate. Costs are still 0: enter your broker's values under “Costs”. No orders are sent.") } else { t("目安の計算です。荒れた相場では、すべりがもっと大きくなることがあります。注文はしません。", "An estimate. Slippage can be larger in fast markets. No orders are sent.") });
         });
         self.show_lot = open;
         let now_v = (self.lot.entry, self.lot.stop, self.lot.target);
@@ -388,7 +414,56 @@ impl App {
         });
     }
 
-    fn lot_result(&mut self, ui: &mut Ui, th: &Theme, spec: &Spec, rate: Rate) {
+    /// スプレッド・すべり・手数料の欄
+    fn lot_costs(&mut self, ui: &mut Ui, th: &Theme, sym: &str, spec: &Spec) -> Cost {
+        let key = over_key(spec.kind, sym);
+        let was = self.s.lot.cost(sym, spec.kind);
+        let mut c = was;
+        let pct = by_pct(spec.kind);
+        let (scale, word) = if spec.pip > 0.0 { (spec.pip, "pips") } else { (1.0, t("値幅", "width")) };
+        let speed = if spec.pip > 0.0 { 0.02 } else { (self.lot.entry * 1e-5).max(1e-9) };
+        let ccy = if self.s.lot.ccy == "JPY" { t("円", "JPY").to_string() } else { self.s.lot.ccy.clone() };
+        egui::CollapsingHeader::new(t("かかる費用", "Costs")).id_salt("lotcost").default_open(!self.narrow).show(ui, |ui| {
+            egui::Grid::new("lotcosts").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+                for (label, tip, v) in [
+                    (t("スプレッド", "Spread"), t("買値と売値の差。損切りでも利確でもかかります。この銘柄だけの値です", "Bid–ask difference, paid at both stop and target. For this symbol only"), &mut c.spread),
+                    (t("すべり", "Slippage"), t("損切りが、決めた値段から悪い方へずれる分。利確には入れません", "How far the stop may fill beyond its price. Not applied to the target"), &mut c.slip),
+                ] {
+                    ui.label(label).on_hover_text(tip);
+                    let mut x = (*v / scale * 1e6).round() / 1e6;
+                    if num(ui, &mut x, 84.0, speed, 1e12, plain) {
+                        *v = x * scale;
+                    }
+                    ui.label(word);
+                    ui.end_row();
+                }
+                ui.label(t("手数料", "Fee")).on_hover_text(if pct { t("売買した金額に対する割合。買うときと売るときの両方にかかります", "Share of the traded amount, charged on entry and on exit") } else { t("1ロットを建てて閉じるまでの合計を、口座の通貨で入れます", "Total for opening and closing one lot, in the account currency") });
+                num(ui, if pct { &mut c.pct } else { &mut c.fee }, 84.0, if pct { 0.002 } else if self.s.lot.ccy == "JPY" { 5.0 } else { 0.05 }, if pct { 100.0 } else { 1e9 }, plain);
+                ui.label(if pct { t("%(片道)", "% per side").to_string() } else { format!("{ccy}{}", t("/ロット(往復)", " per lot (round trip)")) });
+                ui.end_row();
+            });
+            note(ui, th, if spec.kind == Kind::Fx { t("スプレッドとすべりは通貨の組ごと、手数料は FX 全体で覚えます。", "Spread and slippage are kept per pair; the fee is shared by all FX pairs.") } else { t("この銘柄の値として覚えます。", "Kept for this symbol.") });
+        });
+        if c != was {
+            let w = Width { spread: c.spread, slip: c.slip };
+            if w == Width::default() {
+                self.s.lot.width.remove(sym);
+            } else {
+                self.s.lot.width.insert(sym.into(), w);
+            }
+            let fee = if pct { c.pct } else { c.fee };
+            let mut o = self.s.lot.over.get(&key).cloned().unwrap_or_default();
+            o.fee = (fee > 0.0).then_some(fee);
+            if o == Over::default() {
+                self.s.lot.over.remove(&key);
+            } else {
+                self.s.lot.over.insert(key, o);
+            }
+        }
+        c
+    }
+
+    fn lot_result(&mut self, ui: &mut Ui, th: &Theme, spec: &Spec, rate: Rate, cost: Cost) {
         let ccy = self.s.lot.ccy.clone();
         let warn = |ui: &mut Ui, s: &str| {
             ui.label(egui::RichText::new(s).color(th.accent).size(12.0));
@@ -412,7 +487,8 @@ impl App {
         }
         let Some(rate) = rate.get() else { return warn(ui, t("為替の値を取れませんでした。上の欄に入れてください", "Could not get the rate. Enter it above")) };
         let (e, st, tg) = (self.lot.entry, self.lot.stop, self.lot.target);
-        let loss1 = lot::per_lot(e - st, spec.contract, rate);
+        let value = spec.contract * rate;
+        let loss1 = cost.loss(e, st, value);
         let u = unit(spec);
         let risk = self.s.lot.risk();
         let mut min_over = false;
@@ -453,8 +529,9 @@ impl App {
                 });
             }
             let sign = if tg == e { 0.0 } else if (tg > e) == (st <= e) { 1.0 } else { -1.0 };
-            let gain = sign * lot::per_lot(tg - e, spec.contract, rate) * lots;
+            let gain = cost.gain(e, tg, sign * (tg - e).abs(), value) * lots;
             let loss = -loss1 * lots;
+            let free = cost == Cost::default();
             egui::Grid::new("lotres").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
                 let mut row = |a: &str, b: String| {
                     ui.label(egui::RichText::new(a).color(th.dim).size(12.0));
@@ -464,7 +541,11 @@ impl App {
                 row(t("損切りで", "At stop"), format!("{}{}", signed(loss, &ccy), of_bal(loss)));
                 row(t("利確で", "At target"), format!("{}{}", signed(gain, &ccy), of_bal(gain)));
                 if e != st {
-                    row(t("損益比", "R/R"), format!("{:.2}", sign * (tg - e).abs() / (e - st).abs()));
+                    row(if free { t("損益比", "R/R") } else { t("損益比(費用こみ)", "R/R after costs") }, format!("{:.2}", gain / -loss));
+                }
+                if !free {
+                    // 損切りになったときの、値動きのほかにかかる分
+                    row(t("うち費用", "Costs at stop"), signed(loss + (e - st).abs() * value * lots, &ccy));
                 }
                 if spec.pip > 0.0 {
                     let one = spec.pip * units * rate;
@@ -475,6 +556,9 @@ impl App {
                     row(t("換算", "Rate"), format!("1 {} = {} {ccy}", spec.quote, fmt_price(rate)));
                 }
             });
+            if sign > 0.0 && gain <= 0.0 {
+                warn(ui, t("利確しても、費用の方が大きくなります", "Costs are larger than the gain at the target"));
+            }
             if sign < 0.0 {
                 warn(ui, t("利確と損切りが、建値の同じ側にあります", "Target and stop are on the same side"));
             }
@@ -537,8 +621,10 @@ impl App {
                     ui.end_row();
                 }
             });
-            if o != Over::default() && ui.button(t("初めの値に戻す", "Reset to defaults")).clicked() {
-                o = Over::default();
+            // 手数料は「かかる費用」の方にあるので、ここでは戻さない
+            let base = Over { fee: o.fee, ..Default::default() };
+            if o != base && ui.button(t("初めの値に戻す", "Reset to defaults")).clicked() {
+                o = base;
             }
         });
         if o != was {
@@ -565,13 +651,27 @@ mod tests {
 
     #[test]
     fn rules_can_be_changed() {
-        let o = Over { contract: Some(10_000.0), pip: Some(5.0), quote: Some("EUR".into()), step: Some(0.0), lev: None };
+        let o = Over { contract: Some(10_000.0), pip: Some(5.0), quote: Some("EUR".into()), step: Some(0.0), lev: None, fee: None };
         // FX では pip と通貨は動かさない。0 の刻みは使わない
         let s = apply(lot::spec("YAHOO:USDJPY=X", 156.0), Some(&o));
         assert_eq!((s.contract, s.pip, s.quote.as_str(), s.step), (10_000.0, 0.01, "JPY", 0.01));
         let s = apply(lot::spec("MT5:JP225", 50_000.0), Some(&o));
         assert_eq!((s.contract, s.pip, s.quote.as_str(), s.check), (10_000.0, 5.0, "EUR", false));
         assert_eq!(over_key(Kind::Fx, "MT5:EURUSD"), "FX");
+    }
+
+    #[test]
+    fn cost_is_per_symbol_and_fee_is_shared_in_fx() {
+        let mut c = LotCfg::default();
+        c.width.insert("YAHOO:USDJPY=X".into(), Width { spread: 0.002, slip: -1.0 });
+        c.over.insert("FX".into(), Over { fee: Some(700.0), ..Default::default() });
+        c.over.insert("YAHOO:AAPL".into(), Over { fee: Some(0.5), ..Default::default() });
+        assert_eq!(c.cost("YAHOO:USDJPY=X", Kind::Fx), Cost { spread: 0.002, slip: 0.0, fee: 700.0, pct: 0.0 });
+        assert_eq!(c.cost("YAHOO:EURUSD=X", Kind::Fx), Cost { fee: 700.0, ..Default::default() });
+        assert_eq!(c.cost("YAHOO:AAPL", Kind::Share), Cost { pct: 0.5, ..Default::default() });
+        // 前の版で保存したもの(費用の項目が無い)も読める
+        let old: LotCfg = serde_json::from_str(r#"{"balance":5.0,"over":{"FX":{"contract":1000.0}}}"#).unwrap();
+        assert_eq!((old.balance, old.cost("x", Kind::Fx)), (5.0, Cost::default()));
     }
 
     #[test]

@@ -166,9 +166,34 @@ pub fn legs(from: &str, to: &str) -> Option<(f64, Vec<String>)> {
     Some((k, v))
 }
 
-/// 1ロットで dist だけ動いたときの、口座の通貨での金額
-pub fn per_lot(dist: f64, contract: f64, rate: f64) -> f64 {
-    dist.abs() * contract * rate
+/// 売買にかかる費用
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Cost {
+    /// 買値と売値の差(値幅)。損切りでも利確でもかかる
+    pub spread: f64,
+    /// 損切りが、決めた値段から悪い方へずれる分(値幅)。利確は指値なので、ずれないとみなす
+    pub slip: f64,
+    /// 1ロットの往復の手数料(口座の通貨)
+    pub fee: f64,
+    /// 売買した金額に対する、片道の手数料(%)
+    pub pct: f64,
+}
+
+impl Cost {
+    /// value は、値段が 1 動いたときの1ロットの損益(1ロットの大きさ × 換算の値)
+    fn fees(&self, entry: f64, exit: f64, value: f64) -> f64 {
+        self.fee + self.pct / 100.0 * (entry + exit) * value
+    }
+
+    /// 損切りになったときの、1ロットの損失(費用こみ、正の数)
+    pub fn loss(&self, entry: f64, stop: f64, value: f64) -> f64 {
+        ((entry - stop).abs() + self.spread + self.slip) * value + self.fees(entry, stop, value)
+    }
+
+    /// move_ だけ有利に動いて利確したときの、1ロットの損益(費用を引いたもの。費用の方が大きければ負)
+    pub fn gain(&self, entry: f64, target: f64, move_: f64, value: f64) -> f64 {
+        (move_ - self.spread) * value - self.fees(entry, target, value)
+    }
 }
 
 /// 損失が risk をこえない、いちばん大きいロット数(刻みで切り捨て)。
@@ -210,16 +235,35 @@ mod tests {
         let s = spec("YAHOO:USDJPY=X", 156.0);
         assert_eq!((s.kind, s.base.as_str(), s.quote.as_str(), s.pip, s.contract), (Kind::Fx, "USD", "JPY", 0.01, 100_000.0));
         // 100万円の1% = 1万円。20 pips なら 0.5 ロット
-        let loss = per_lot(156.0 - 155.8, s.contract, 1.0);
+        let loss = Cost::default().loss(156.0, 155.8, s.contract);
         assert!(near(loss, 20_000.0));
         assert_eq!(lots_for(10_000.0, loss, s.step), Some(0.5));
         // ユーロドル: 50 pips = 500ドル = 75,000円。0.1333… は切り捨てて 0.13
         let s = spec("MT5:EURUSD.r", 1.1);
         assert_eq!((s.kind, s.quote.as_str(), s.pip), (Kind::Fx, "USD", 0.0001));
-        let loss = per_lot(0.005, s.contract, 150.0);
+        let loss = Cost::default().loss(1.1, 1.095, s.contract * 150.0);
         assert!(near(loss, 75_000.0));
         assert_eq!(lots_for(10_000.0, loss, s.step), Some(0.13));
         assert_eq!(spec("YAHOO:JPY=X", 156.0).base, "USD");
+    }
+
+    #[test]
+    fn costs() {
+        // ドル円10万通貨: 損切り20・スプレッド0.5・すべり1 pips と、往復700円
+        let c = Cost { spread: 0.005, slip: 0.01, fee: 700.0, pct: 0.0 };
+        let loss = c.loss(156.0, 155.8, 100_000.0);
+        assert!(near(loss, 21_500.0 + 700.0));
+        assert_eq!(lots_for(10_000.0, loss, 0.01), Some(0.45));
+        // 売りでも同じだけ悪くなる
+        assert!(near(c.loss(156.0, 156.2, 100_000.0), loss));
+        // 利確には、すべりを入れない
+        assert!(near(c.gain(156.0, 156.4, 0.4, 100_000.0), 39_500.0 - 700.0));
+        // 費用の方が大きければ、利確しても損
+        assert!(c.gain(156.0, 156.001, 0.001, 100_000.0) < 0.0);
+        // 片道 0.1%: 建てるときと閉じるときの両方の金額にかかる
+        let c = Cost { pct: 0.1, ..Default::default() };
+        assert!(near(c.loss(100.0, 90.0, 1.0), 10.0 + 0.1 + 0.09));
+        assert!(near(c.gain(100.0, 120.0, 20.0, 1.0), 20.0 - 0.1 - 0.12));
     }
 
     #[test]
