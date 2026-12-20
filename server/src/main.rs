@@ -2,7 +2,8 @@
 //! web/ の中身を返すほか、ブラウザから直接は取れない株・FXの価格を中継する。
 //!
 //!   sumi-serve                 この Mac だけで開く (http://127.0.0.1:4174)
-//!   sumi-serve --lan           同じ Wi-Fi のスマホなどからも開けるようにする
+//!   sumi-serve --lan           同じ Wi-Fi のスマホなどからも開けるようにする(通信は暗号化されない。
+//!                              --key がなければ、ほかの端末からは同期と MT5 を使えない)
 //!   sumi-serve --port 8080 --dir path/to/web
 //!   sumi-serve --key あいことば   設定の同期(/state)に合言葉を付ける
 //!   sumi-serve --host mac.example.net   この名前で開くのを許す(--key を付けないとき)
@@ -91,7 +92,7 @@ fn host_name(h: &str) -> String {
 /// 合言葉なしで、同期データや MT5 を使わせてよい相手か。
 /// - ほかのサイトのページが裏で送ってきたもの(Origin が違う・cross-site)は通さない
 /// - 自分の持っているドメインをこの PC に向けて同じサイトのふりをする手口もあるので、名前も確かめる。
-///   localhost・IP アドレス・点のない名前・*.local のほかは --host で許したものだけ
+///   localhost と IP アドレスのほかは、--host で許したものだけ
 fn trusted(origin: Option<&str>, site: Option<&str>, host: Option<&str>, allow: &[String]) -> bool {
     let name = host_name(host.unwrap_or(""));
     if name.is_empty() || site.is_some_and(|s| s.eq_ignore_ascii_case("cross-site")) {
@@ -103,13 +104,20 @@ fn trusted(origin: Option<&str>, site: Option<&str>, host: Option<&str>, allow: 
             return false;
         }
     }
-    name.parse::<std::net::IpAddr>().is_ok() || !name.contains('.') || name.ends_with(".local") || name.ends_with(".localhost") || allow.iter().any(|a| a.eq_ignore_ascii_case(&name))
+    name.parse::<std::net::IpAddr>().is_ok() || name == "localhost" || name.ends_with(".localhost") || allow.iter().any(|a| a.eq_ignore_ascii_case(&name))
+}
+
+/// 同じ PC からつないできたか
+fn near(a: &std::net::SocketAddr) -> bool {
+    a.ip().to_canonical().is_loopback()
 }
 
 /// 通してよければ None。だめなら (番号, 理由)
 pub(crate) fn refuse(req: &tiny_http::Request, gate: &Gate) -> Option<(u16, &'static str)> {
     match &gate.key {
         Some(k) => (!header(req, "X-Sumi-Key").is_some_and(|v| same(v, k))).then_some((401, "合言葉が違います")),
+        // 合言葉がないなら、この PC からだけ。--lan で開いていても、ほかの端末には同期データと MT5 を渡さない
+        None if !req.remote_addr().is_some_and(near) => Some((403, "ほかの端末から使うには、sumi-serve を --key で合言葉を付けて動かしてください")),
         None => (!trusted(header(req, "Origin"), header(req, "Sec-Fetch-Site"), header(req, "Host"), &gate.hosts)).then_some((403, "この開き方では使えません。sumi-serve に --key で合言葉を付けるか、--host で今の名前を許してください")),
     }
 }
@@ -119,6 +127,18 @@ pub(crate) fn refuse(req: &tiny_http::Request, gate: &Gate) -> Option<(u16, &'st
 pub(crate) struct Gate {
     key: Option<String>,
     hosts: Vec<String>,
+}
+
+/// 中身が暗号化されているか(アプリの設定で合言葉を決めたとき)
+fn sealed(env: &serde_json::Value) -> bool {
+    env["data"].get("sumi_enc").is_some()
+}
+
+/// 暗号化したあとに、暗号化する前の控えが平文で残らないようにする
+fn drop_plain_copy(bak: &Path) {
+    if std::fs::read(bak).ok().and_then(|b| serde_json::from_slice(&b).ok()).is_some_and(|v| !sealed(&v)) {
+        let _ = std::fs::remove_file(bak);
+    }
 }
 
 const STATE_MAX: usize = 16 * 1024 * 1024;
@@ -161,7 +181,12 @@ fn state(mut req: tiny_http::Request, file: &Path, gate: &Gate, lock: &std::sync
         }
         let tmp = file.with_extension("tmp");
         match std::fs::write(&tmp, &body).and_then(|_| std::fs::rename(&tmp, file)) {
-            Ok(()) => respond(req, 200, "application/json", b"{\"ok\":true}".to_vec()),
+            Ok(()) => {
+                if sealed(&env) {
+                    drop_plain_copy(&file.with_extension("bak"));
+                }
+                respond(req, 200, "application/json", b"{\"ok\":true}".to_vec())
+            }
             Err(e) => respond(req, 500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
         }
     }
@@ -217,8 +242,10 @@ fn main() {
     if lan {
         println!("同じネットワークの端末からは http://<このパソコンのIPアドレス>:{port} で開けます");
         if key.is_none() {
-            println!("注意: --key がないので、同じネットワークの誰でも同期データ(/state)を読み書きできます");
+            println!("--key がないので、ほかの端末からはチャートだけ見られます(同期と MT5 は、この PC だけ)");
         }
+        println!("注意: --lan の通信は暗号化されません。家など信頼できるネットワークだけで使ってください。");
+        println!("      http:// で開いた画面には、AI の API キーや Firebase・Supabase のパスワードを入れないでください");
     }
     println!("同期データの保存先: {}", data.display());
     let site = Site { root: dir.canonicalize().unwrap_or(dir), gate: Gate { key, hosts }, data, lock, mt5 };
@@ -301,14 +328,23 @@ mod tests {
         assert!(ok(Some("http://127.0.0.1:4174"), Some("same-origin"), Some("127.0.0.1:4174")));
         assert!(ok(Some("http://192.168.1.5:4174"), None, Some("192.168.1.5:4174")));
         assert!(ok(Some("http://[::1]:4174"), None, Some("[::1]:4174")));
-        assert!(ok(None, None, Some("macbook.local:4174")) && ok(None, None, Some("localhost:4174")));
+        assert!(ok(None, None, Some("localhost:4174")) && ok(None, None, Some("sumi.localhost:4174")));
         assert!(ok(Some("https://mac.example.net"), None, Some("mac.example.net")));
+        // 同じネットワークのだれかが名乗れる名前は、--host で許すまで通さない
+        assert!(!ok(None, None, Some("macbook.local:4174")) && !ok(None, None, Some("macbook:4174")));
         // ほかのサイトのページ・別のポートのページ・乗っ取ったドメイン
         assert!(!ok(Some("https://evil.example"), Some("cross-site"), Some("127.0.0.1:4174")));
         assert!(!ok(Some("http://127.0.0.1:3000"), Some("same-site"), Some("127.0.0.1:4174")));
         assert!(!ok(None, Some("cross-site"), Some("127.0.0.1:4174")));
         assert!(!ok(Some("http://evil.example:4174"), Some("same-origin"), Some("evil.example:4174")));
         assert!(!ok(Some("null"), None, Some("127.0.0.1:4174")) && !ok(None, None, None));
+    }
+
+    #[test]
+    fn only_this_pc_without_a_key() {
+        let at = |s: &str| near(&s.parse().unwrap());
+        assert!(at("127.0.0.1:5000") && at("[::1]:5000") && at("[::ffff:127.0.0.1]:5000"));
+        assert!(!at("192.168.1.8:5000") && !at("[fe80::1]:5000") && !at("[::ffff:192.168.1.8]:5000"));
     }
 
     #[test]
@@ -373,7 +409,7 @@ mod tests {
         let data = file.clone();
         let t = std::thread::spawn(move || {
             let lock = std::sync::Mutex::new(());
-            for _ in 0..7 {
+            for _ in 0..8 {
                 state(server.recv().unwrap(), &data, &Gate::default(), &lock);
             }
         });
@@ -395,6 +431,9 @@ mod tests {
         assert_eq!(call("POST", &me, "", r#"{"saved_at":8,"data":{}}"#), 200);
         assert!(std::fs::read_to_string(file.with_extension("bak")).unwrap().contains(":5,"));
         assert_eq!(call("GET", &me, "", ""), 200);
+        // 暗号化した中身で上書きしたら、平文の控えは消す
+        assert_eq!(call("POST", &me, "", r#"{"saved_at":9,"data":{"sumi_enc":1}}"#), 200);
+        assert!(!file.with_extension("bak").exists());
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,13 +1,11 @@
 // Sumi Chart のブラウザ版は、ブラウザの制限で Yahoo Finance に直接つなげないので、ここを通す。
 // ログインした本人(Firebase Auth の ID トークンを持つ人)だけが使える。だれでも使える中継にはしない。
-// 登録は Firebase の設定で止めないかぎり誰でもできるので、functions/.env に
-//   ALLOWED_EMAILS=自分のメールアドレス,家族のメールアドレス
-// と書いておくと、その人だけに絞れる(書かなければ、ログインした人なら使える)。
-// メールアドレスは登録のときに本人か確かめていないので、書く前に自分(家族)の登録を済ませておくこと。
-// 先にほかの人がそのアドレスで登録していると、その人が通ってしまう。確実にしたいときは、
-// Firebase コンソールの Authentication に出る「ユーザー UID」で
-//   ALLOWED_UIDS=xxxxxxxx,yyyyyyyy
-// と書く。両方書いたときは、どちらかに合えば使える。
+// 登録は Firebase の設定で止めないかぎり誰でもできるので、使ってよい人を functions/.env に書く。
+// 書いていなければ、だれも使えない(知らない人が登録して使うのを防ぐ)。
+//   ALLOWED_UIDS=xxxxxxxx,yyyyyyyy       アプリの「設定 → 同期」に出るユーザー UID
+//   ALLOWED_EMAILS=自分のメールアドレス    登録を済ませてから書く
+// メールアドレスは登録のときに本人か確かめていないので、先にほかの人がそのアドレスで登録していると、
+// その人が通ってしまう。UID の方が確実。両方書いたときは、どちらかに合えば使える。
 // 中継するのは値段のチャート(v8/finance/chart)だけ。
 
 const { onRequest } = require("firebase-functions/v2/https");
@@ -23,7 +21,6 @@ const ALLOWED = list(process.env.ALLOWED_EMAILS).map((s) => s.toLowerCase());
 const UIDS = list(process.env.ALLOWED_UIDS);
 
 function allowed(user) {
-  if (!ALLOWED.length && !UIDS.length) return true;
   return UIDS.includes(user.uid) || ALLOWED.includes(String(user.email || "").toLowerCase());
 }
 
@@ -53,7 +50,7 @@ exports.yahoo = onRequest({ region: "asia-northeast1", maxInstances: 2, memory: 
     return res.status(401).send("ログインしてください");
   }
   if (!allowed(user)) {
-    return res.status(403).send("このアカウントでは使えません");
+    return res.status(403).send(ALLOWED.length || UIDS.length ? "このアカウントでは使えません" : "functions/.env に ALLOWED_UIDS を書いて、置き直してください");
   }
   const url = upstream(req.originalUrl);
   if (!url) {

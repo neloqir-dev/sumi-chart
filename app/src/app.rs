@@ -9,6 +9,7 @@ use crate::net::{self, Net, NetMsg};
 use serde_json::{json, Value};
 use crate::data::{self, Hub, Tf};
 use crate::model::*;
+use crate::seal::{OpenErr, Seal};
 use crate::t;
 use crate::theme::{ink, Theme, ThemeKind, LINE_MIN};
 use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
@@ -76,10 +77,14 @@ struct Saved {
     /// 前に同期したときの中身(JSON)。三方向マージの土台
     sync_base: String,
     sync_hash: u64,
-    /// 同期先: 0 = sumi-serve、1 = Firebase
+    /// 同期先: 0 = sumi-serve、1 = Firebase、2 = Supabase
     sync_backend: u8,
     fb: crate::cloud::FbConfig,
     fb_session: Option<crate::cloud::Session>,
+    sb: crate::supa::SbConfig,
+    sb_session: Option<crate::cloud::Session>,
+    /// 同期データを暗号化する鍵。なければ、暗号化せずに送る
+    sync_seal: Option<Seal>,
     ai_key: String,
     ai_model: String,
     templates: Vec<IndTemplate>,
@@ -88,7 +93,7 @@ struct Saved {
     hide_draw: bool,
     hide_legend: bool,
     alert_webhook: String,
-    /// sync_base がどの Firebase アカウントのものか。ログインし直しても同じ人なら、前の続きから同期する
+    /// sync_base がどのアカウントのものか。ログインし直しても同じ人なら、前の続きから同期する
     sync_uid: String,
     /// 初めての同期・手動の受け取りで置きかわる前の、この端末の中身(1回分だけ)
     sync_backup: String,
@@ -96,11 +101,23 @@ struct Saved {
     lot: lot::LotCfg,
 }
 
+/// 暗号化のせいで同期を止めているわけ。止めている間は、置き場に何も書かない
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lock {
+    No,
+    /// 置き場の中身を開ける鍵がない
+    NeedPass,
+    /// 暗号化していたはずの置き場が、平文になっている
+    Plain,
+    /// 開けない(中身が壊れているか、アプリが古い)
+    Broken,
+}
+
 /// 指標の設定で、別ウィンドウの画面を指すときに足す番号
 const POP: usize = 1000;
 
 /// 端末ごとに持つ項目。同期では送らないし、受け取っても上書きしない
-const LOCAL_KEYS: [&str; 22] = ["lot", "fav_bar", "fav_pos", "sync_uid", "sync_backup", "pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
+const LOCAL_KEYS: [&str; 25] = ["sb", "sb_session", "sync_seal", "lot", "fav_bar", "fav_pos", "sync_uid", "sync_backup", "pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
 
 /// 新しい番号。ほかの端末と同期しても重ならないよう、時刻と乱数から作る
 fn fresh_uid(next: &mut u64) -> u64 {
@@ -176,6 +193,9 @@ impl Default for Saved {
             sync_backend: 0,
             fb: Default::default(),
             fb_session: None,
+            sb: Default::default(),
+            sb_session: None,
+            sync_seal: None,
             ai_key: String::new(),
             ai_model: net::AI_MODELS[0].0.to_string(),
             templates: Vec::new(),
@@ -333,6 +353,14 @@ pub struct App {
     sync_poll: f64,
     /// 送っている最中の中身(送れたら、次のマージの土台になる)
     sync_pending: Option<Value>,
+    /// 暗号化のせいで同期を止めているわけ
+    sync_lock: Lock,
+    /// 入れてもらった合言葉。次に受け取ったときに、置き場の中身に合わせて鍵にする
+    pass_try: Option<String>,
+    pass_input: String,
+    pass_show: bool,
+    /// 暗号化をやめるところ(平文で置けたら、鍵を捨てる)
+    unseal: bool,
     fb_email: String,
     fb_password: String,
     auth_busy: bool,
@@ -491,6 +519,11 @@ impl App {
             sync_next: 0.0,
             sync_poll: 0.0,
             sync_pending: None,
+            sync_lock: Lock::No,
+            pass_try: None,
+            pass_input: String::new(),
+            pass_show: false,
+            unseal: false,
             fb_email: String::new(),
             fb_password: String::new(),
             auth_busy: false,
@@ -1029,9 +1062,34 @@ impl App {
         }
     }
 
-    /// 今の同期先。Firebase でログインしていなければ None
+    /// 今の同期先のログイン(sumi-serve にはない)
+    fn session(&self) -> Option<&crate::cloud::Session> {
+        match self.s.sync_backend {
+            1 => self.s.fb_session.as_ref(),
+            2 => self.s.sb_session.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn session_slot(&mut self, backend: u8) -> &mut Option<crate::cloud::Session> {
+        if backend == 2 { &mut self.s.sb_session } else { &mut self.s.fb_session }
+    }
+
+    /// 次の見回りで、ログインの印を取り直す
+    fn expire_session(&mut self) {
+        let b = self.s.sync_backend;
+        if let Some(sess) = self.session_slot(b).as_mut() {
+            sess.exp_ms = 0;
+        }
+    }
+
+    /// 今の同期先。Firebase・Supabase でログインしていなければ None
     fn sync_target(&self) -> Option<net::Target> {
         match self.s.sync_backend {
+            2 => match (&self.s.sb_session, self.s.sb.ready()) {
+                (Some(sess), true) => Some(net::Target::Supa { cfg: self.s.sb.clone(), session: sess.clone() }),
+                _ => None,
+            },
             1 => match (&self.s.fb_session, self.s.fb.ready()) {
                 (Some(sess), true) => Some(net::Target::Fire { cfg: self.s.fb.clone(), session: sess.clone() }),
                 _ => None,
@@ -1050,7 +1108,14 @@ impl App {
         self.s.sync_token.clear();
         self.s.sync_base.clear();
         self.s.sync_hash = 0;
-        self.s.sync_uid = self.s.fb_session.as_ref().filter(|_| self.s.sync_backend == 1).map(|x| x.uid.clone()).unwrap_or_default();
+        self.s.sync_uid = self.session().map(|x| x.uid.clone()).unwrap_or_default();
+        // 新しい置き場には、まだ平文の中身があってもよい(受け取ってから、暗号化して置き直す)
+        if let Some(seal) = self.s.sync_seal.as_mut() {
+            seal.seen = false;
+        }
+        self.sync_lock = Lock::No;
+        self.pass_try = None;
+        self.unseal = false;
         self.sync_pulled = false;
         self.sync_busy = false;
         self.sync_pending = None;
@@ -1074,10 +1139,152 @@ impl App {
     }
 
     fn push_doc(&mut self, target: &net::Target, doc: Value, force: bool) {
+        // 鍵があるなら、必ず暗号化して送る。できなければ送らない
+        let wire = match &self.s.sync_seal {
+            Some(seal) if !self.unseal => match seal.wrap(&doc) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.sync_status = format!("{}: {e}", t("暗号化できないので、送りませんでした", "Not sent: encryption failed"));
+                    return;
+                }
+            },
+            _ => doc.clone(),
+        };
         self.sync_busy = true;
-        self.sync_pending = Some(doc.clone());
+        self.sync_pending = Some(doc);
         let expect = Some(self.s.sync_token.as_str()).filter(|t| !t.is_empty());
-        self.net.push(target, expect, force, doc);
+        self.net.push(target, expect, force, wire);
+    }
+
+    /// 届いた中身を、開けるなら開く。開けなければ、わけを覚えて同期を止める。
+    /// 入れてもらった合言葉があれば、ここで置き場の中身に合わせて鍵にする
+    fn unwrap_pulled(&mut self, v: Value) -> Option<Value> {
+        let pass = self.pass_try.take();
+        let fail = |app: &mut Self, lock: Lock, msg: &str| {
+            // 初めて止まったときだけ、画面にも知らせる
+            if app.sync_lock != lock {
+                app.toast(msg.to_string());
+            }
+            app.sync_lock = lock;
+            app.sync_status = msg.to_string();
+            None
+        };
+        if !crate::seal::sealed(&v) {
+            if let Some(p) = pass {
+                match Seal::create(&p) {
+                    Ok(s) => self.s.sync_seal = Some(s),
+                    Err(e) => {
+                        self.sync_status = e;
+                        return None;
+                    }
+                }
+            } else if self.s.sync_seal.as_ref().is_some_and(|s| s.seen) && !self.unseal {
+                return fail(self, Lock::Plain, t("同期を止めました: 暗号化していた同期先のデータが、暗号化されていないものに変わっています(設定 → 同期)", "Sync paused: the encrypted data at the sync target was replaced by unencrypted data (Settings → Sync)"));
+            }
+            // ほかの端末が先に暗号化をやめていた
+            if std::mem::take(&mut self.unseal) {
+                self.s.sync_seal = None;
+            }
+            self.sync_lock = Lock::No;
+            return Some(v);
+        }
+        if let Some(p) = pass {
+            match Seal::for_remote(&p, &v).map(|s| (s.open(&v), s)) {
+                Ok((Ok(doc), mut s)) => {
+                    s.seen = true;
+                    self.s.sync_seal = Some(s);
+                    self.sync_lock = Lock::No;
+                    return Some(doc);
+                }
+                Ok((Err(OpenErr::Bad), _)) => {
+                    self.sync_lock = Lock::NeedPass;
+                    self.sync_status = t("暗号の合言葉が違います", "Wrong passphrase").into();
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match self.s.sync_seal.as_ref().map(|s| s.open(&v)) {
+            Some(Ok(doc)) => {
+                if let Some(s) = self.s.sync_seal.as_mut() {
+                    s.seen = true;
+                }
+                self.sync_lock = Lock::No;
+                Some(doc)
+            }
+            None | Some(Err(OpenErr::OtherKey)) => fail(self, Lock::NeedPass, t("同期を止めました: 同期先のデータは暗号化されています。設定 → 同期 に、暗号の合言葉を入れてください", "Sync paused: the synced data is encrypted. Enter the passphrase under Settings → Sync")),
+            Some(Err(_)) => fail(self, Lock::Broken, t("同期を止めました: 同期先のデータを開けません(壊れているか、このアプリが古い)", "Sync paused: the synced data cannot be opened (damaged, or this app is too old)")),
+        }
+    }
+
+    /// 設定の「暗号化」の欄。push は「この端末の中身で上書きする」
+    fn seal_ui(&mut self, ui: &mut Ui, th: &Theme, fw: f32, cell: f32, push: &mut bool) {
+        let ok = !self.sync_busy && self.sync_target().is_some();
+        ui.vertical(|ui| {
+            ui.set_max_width(cell);
+            let dim = |s: &str| egui::RichText::new(s).color(th.dim).size(11.5);
+            match (self.sync_lock, self.s.sync_seal.is_some()) {
+                (Lock::Plain, _) => {
+                    ui.label(t("同期先が、暗号化されていない中身に変わっています。", "The synced data is no longer encrypted."));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(ok, egui::Button::new(t("この端末の中身で暗号化し直す", "Re-encrypt from this device"))).clicked() {
+                            *push = true;
+                        }
+                        if ui.add_enabled(ok, egui::Button::new(t("この端末でもやめる", "Turn off here too"))).on_hover_text(t("ほかの端末で暗号化をやめたときは、こちら", "If you turned encryption off on another device")).clicked() {
+                            self.s.sync_seal = None;
+                            self.sync_lock = Lock::No;
+                            self.sync_status.clear();
+                            self.sync_pull(false);
+                        }
+                    });
+                }
+                (Lock::No | Lock::Broken, true) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(t("オン", "On")).strong());
+                        if ui.add_enabled(ok && self.sync_lock == Lock::No, egui::Button::new(t("やめる", "Turn off"))).on_hover_text(t("同期先のデータを、暗号化しないものに置き直します", "Replaces the synced data with an unencrypted copy")).clicked() {
+                            self.unseal = true;
+                            self.sync_push(false);
+                        }
+                    });
+                    ui.label(dim(t("合言葉を変えるときは、一度やめてから決め直します。", "To change the passphrase, turn it off and set a new one.")));
+                }
+                (lock, _) => {
+                    let open = lock == Lock::NeedPass;
+                    if open {
+                        ui.label(t("同期先のデータは暗号化されています。", "The synced data is encrypted."));
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.pass_input).password(!self.pass_show).desired_width(fw).hint_text(t("暗号の合言葉(8文字以上)", "Passphrase (8+ chars)")));
+                    let long = self.pass_input.trim().chars().count() >= crate::seal::MIN_PASS;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(ok && long, egui::Button::new(if open { t("開く", "Unlock") } else { t("暗号化する", "Encrypt") })).clicked() {
+                            self.try_pass();
+                        }
+                        ui.checkbox(&mut self.pass_show, t("文字を見る", "Show"));
+                    });
+                    if open {
+                        if ui.add_enabled(ok && long, egui::Button::new(t("忘れたので作り直す", "Forgot it: start over"))).on_hover_text(t("同期先のデータを捨てて、この端末の中身を、いま入れた合言葉で置き直します", "Discards the synced data and uploads this device's data with the passphrase entered above")).clicked() {
+                            match Seal::create(&std::mem::take(&mut self.pass_input)) {
+                                Ok(s) => {
+                                    self.s.sync_seal = Some(s);
+                                    *push = true;
+                                }
+                                Err(e) => self.sync_status = e,
+                            }
+                        }
+                    } else {
+                        ui.label(dim(t("決めると、この端末の中で暗号化してから送ります。合言葉は送りません。忘れると、同期先のデータは開けません。", "Data is encrypted on this device before it is sent. The passphrase is never sent. If you forget it, the synced data cannot be opened.")));
+                    }
+                }
+            }
+        });
+    }
+
+    /// 暗号化を始める・置き場の暗号を開く
+    fn try_pass(&mut self) {
+        self.pass_try = Some(std::mem::take(&mut self.pass_input));
+        self.unseal = false;
+        self.sync_status = t("確かめています…", "Checking…").into();
+        self.sync_pull(false);
     }
 
     /// 相手の中身(token の版)とそろった
@@ -1153,22 +1360,33 @@ impl App {
     }
 
     /// ログインが切れた。同期の続き(土台)は残しておき、同じ人がログインし直したら続きから始める
-    fn auth_lost(&mut self, why: String) {
+    fn auth_lost(&mut self, backend: u8, why: String) {
         self.auth_busy = false;
-        self.s.fb_session = None;
-        crate::set_session_cookie("");
+        *self.session_slot(backend) = None;
+        if backend == 1 {
+            crate::set_session_cookie("");
+        }
         self.auth_status = why.clone();
         self.toast(why);
     }
 
-    fn on_auth(&mut self, res: Result<crate::cloud::Session, String>, now: f64) {
+    fn on_auth(&mut self, backend: u8, res: Result<crate::cloud::Session, String>, now: f64) {
         self.auth_busy = false;
+        if backend != self.s.sync_backend {
+            // 頼んだあとで同期先を変えた。取り直した印だけ覚えておく
+            if let (Ok(sess), true) = (res, self.session_slot(backend).is_some()) {
+                *self.session_slot(backend) = Some(sess);
+            }
+            return;
+        }
         match res {
             Ok(sess) => {
                 let changed = self.s.sync_uid != sess.uid;
-                crate::set_session_cookie(&sess.id_token);
+                if backend == 1 {
+                    crate::set_session_cookie(&sess.id_token);
+                }
                 self.s.sync_uid = sess.uid.clone();
-                self.s.fb_session = Some(sess);
+                *self.session_slot(backend) = Some(sess);
                 self.auth_status.clear();
                 (self.auth_fails, self.auth_next) = (0, 0.0);
                 if changed {
@@ -1196,15 +1414,33 @@ impl App {
                     self.sync_busy = false;
                     let manual = std::mem::take(&mut self.sync_manual);
                     match res {
-                        Ok(Some((token, data))) => {
-                            self.sync_pulled = true;
-                            self.on_pulled(token, data, manual);
-                        }
+                        Ok(Some((token, data))) => match self.unwrap_pulled(data) {
+                            Some(data) => {
+                                self.sync_pulled = true;
+                                self.on_pulled(token.clone(), data, manual);
+                                // 置き場がまだ平文なら、暗号化したもので置き直す(読めない中身だったときは、触らない)
+                                if self.s.sync_seal.as_ref().is_some_and(|s| !s.seen) && !self.sync_busy && self.s.sync_token == token {
+                                    self.sync_push(false);
+                                }
+                            }
+                            None => {
+                                // 開けるまでは何も書かない。ほかの端末が直すかもしれないので、ときどき見る
+                                self.sync_pulled = false;
+                                self.sync_next = now + 20.0;
+                            }
+                        },
                         Ok(None) => {
                             // 同期先にまだ何もない: この端末の中身を最初の版として置く
                             self.sync_pulled = true;
+                            self.sync_lock = Lock::No;
                             self.s.sync_token.clear();
                             self.s.sync_base.clear();
+                            if let Some(p) = self.pass_try.take() {
+                                match Seal::create(&p) {
+                                    Ok(s) => self.s.sync_seal = Some(s),
+                                    Err(e) => self.sync_status = e,
+                                }
+                            }
                             if manual {
                                 self.sync_status = t("同期先にはまだ何も保存されていません", "Nothing saved yet").into();
                             } else {
@@ -1213,9 +1449,7 @@ impl App {
                         }
                         Err(e) => {
                             if e == t("ログインが切れました", "Signed out") {
-                                if let Some(sess) = self.s.fb_session.as_mut() {
-                                    sess.exp_ms = 0; // 次の見回りでトークンを取り直す
-                                }
+                                self.expire_session();
                             }
                             self.sync_status = format!("{}: {e}", t("受け取れません", "Pull failed"));
                             self.sync_next = now + 20.0;
@@ -1227,6 +1461,15 @@ impl App {
                     let sent = self.sync_pending.take();
                     match res {
                         Ok(token) => {
+                            if std::mem::take(&mut self.unseal) {
+                                self.s.sync_seal = None;
+                                self.toast(t("暗号化をやめました。同期先のデータは、これから暗号化されません", "Encryption is off. Synced data is no longer encrypted"));
+                            } else if let Some(s) = self.s.sync_seal.as_mut() {
+                                if !std::mem::replace(&mut s.seen, true) {
+                                    self.toast(t("同期先のデータを暗号化しました。ほかの端末にも、同じ暗号の合言葉を入れてください", "Synced data is now encrypted. Enter the same passphrase on your other devices"));
+                                }
+                            }
+                            self.sync_lock = Lock::No;
                             self.s.sync_token = token;
                             if let Some(doc) = sent {
                                 let text = doc.to_string();
@@ -1242,17 +1485,15 @@ impl App {
                         }
                         Err(net::PushErr::Other(e)) => {
                             if e == t("ログインが切れました", "Signed out") {
-                                if let Some(sess) = self.s.fb_session.as_mut() {
-                                    sess.exp_ms = 0;
-                                }
+                                self.expire_session();
                             }
                             self.sync_status = format!("{}: {e}", t("送れません", "Push failed"));
                             self.sync_next = now + 20.0;
                         }
                     }
                 }
-                NetMsg::Auth(res) => self.on_auth(res, now),
-                NetMsg::AuthLost(e) => self.auth_lost(e),
+                NetMsg::Auth(b, res) => self.on_auth(b, res, now),
+                NetMsg::AuthLost(b, e) => self.auth_lost(b, e),
                 NetMsg::Hook(res) => match res {
                     Ok(()) => self.hook_status = format!("{} {}", t("送りました", "Sent"), now_label(self.s.tz_min)),
                     Err(e) => {
@@ -1320,13 +1561,18 @@ impl App {
                 }
             }
         }
-        // Firebase: トークンが切れる5分前に取り直す
-        if self.s.sync_backend == 1 && !self.auth_busy && now >= self.auth_next {
-            if let Some(sess) = &self.s.fb_session {
-                if sess.exp_ms - crate::now_ms() < 5 * 60_000 && self.s.fb.ready() {
+        // Firebase・Supabase: トークンが切れる5分前に取り直す
+        if !self.auth_busy && now >= self.auth_next && self.session().is_some_and(|s| s.exp_ms - crate::now_ms() < 5 * 60_000) {
+            match self.sync_target() {
+                Some(net::Target::Fire { cfg, session }) => {
                     self.auth_busy = true;
-                    self.net.refresh(&self.s.fb, sess);
+                    self.net.refresh(&cfg, &session);
                 }
+                Some(net::Target::Supa { cfg, session }) => {
+                    self.auth_busy = true;
+                    self.net.supa_refresh(&cfg, &session);
+                }
+                _ => {}
             }
         }
         // 自動同期: 変えたら送り、ほかの端末の変更は20秒ごとに見に行く
@@ -3104,6 +3350,8 @@ impl App {
             };
             // 狭い画面では、見出しの列を引いた残りに欄を収める
             let fw = (ctx.content_rect().width() - 180.0).clamp(120.0, 260.0);
+            // ボタンや文の行は、欄より少し広く使える
+            let cell = (ctx.content_rect().width() - 140.0).clamp(150.0, 420.0);
             match self.settings_tab {
                 0 => {
                     egui::Grid::new("setgrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -3204,40 +3452,84 @@ impl App {
                 }
                 1 => {
                     let mut backend = self.s.sync_backend;
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(t("同期先", "Sync to"));
-                        ui.selectable_value(&mut backend, 1, t("Firebase(どこからでも)", "Firebase (anywhere)"));
+                        ui.selectable_value(&mut backend, 1, "Firebase");
+                        ui.selectable_value(&mut backend, 2, "Supabase");
                         ui.selectable_value(&mut backend, 0, t("自分の sumi-serve", "My sumi-serve"));
                     });
                     if backend != self.s.sync_backend {
                         self.s.sync_backend = backend;
                         self.sync_reset();
                         self.sync_status.clear();
+                        self.auth_status.clear();
+                        (self.auth_fails, self.auth_next) = (0, 0.0);
+                    }
+                    if crate::open_page() {
+                        ui.set_max_width((ctx.content_rect().width() - 36.0).min(560.0));
+                        ui.label(egui::RichText::new(t("この画面は http:// で開いているので、通信が暗号化されません。パスワードや合言葉は、信頼できるネットワーク以外では入れないでください。", "This page is open over http://, so traffic is not encrypted. Do not enter passwords or passphrases here except on a network you trust.")).color(th.accent).size(11.5));
                     }
                     ui.add_space(4.0);
                     egui::Grid::new("syncgrid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                        if self.s.sync_backend == 1 {
-                            let before = self.s.fb.clone();
-                            ui.label(t("プロジェクト ID", "Project ID"));
-                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.project).desired_width(fw).hint_text("my-sumi-chart"));
-                            ui.end_row();
-                            ui.label(t("ウェブ API キー", "Web API key"));
-                            ui.add(egui::TextEdit::singleline(&mut self.s.fb.api_key).password(true).desired_width(fw).hint_text(t("Firebase のプロジェクトの設定にある値", "From Firebase project settings")));
-                            ui.end_row();
-                            if before != self.s.fb {
-                                self.s.fb_session = None;
-                                self.sync_reset();
+                        if self.s.sync_backend != 0 {
+                            let supa = self.s.sync_backend == 2;
+                            if supa {
+                                let before = self.s.sb.clone();
+                                ui.label(t("プロジェクト URL", "Project URL"));
+                                ui.add(egui::TextEdit::singleline(&mut self.s.sb.url).desired_width(fw).hint_text("https://xxxx.supabase.co"));
+                                ui.end_row();
+                                ui.label(t("公開キー", "Public key"));
+                                ui.add(egui::TextEdit::singleline(&mut self.s.sb.key).password(true).desired_width(fw).hint_text("sb_publishable_…"));
+                                ui.end_row();
+                                let (url, key) = (self.s.sb.url.trim(), self.s.sb.key.trim());
+                                let bad = if crate::supa::is_secret_key(key) {
+                                    t("これは何でもできる秘密のキーです。publishable(または anon)の方を入れてください", "That is a secret key with full access. Use the publishable (or anon) key")
+                                } else if !url.is_empty() && !key.is_empty() && !self.s.sb.ready() {
+                                    t("URL は https:// から入れてください", "The URL must start with https://")
+                                } else {
+                                    ""
+                                };
+                                if !bad.is_empty() {
+                                    ui.label("");
+                                    ui.add(egui::Label::new(egui::RichText::new(bad).color(th.accent).size(11.5)).wrap());
+                                    ui.end_row();
+                                }
+                                if before != self.s.sb {
+                                    self.s.sb_session = None;
+                                    self.sync_reset();
+                                }
+                            } else {
+                                let before = self.s.fb.clone();
+                                ui.label(t("プロジェクト ID", "Project ID"));
+                                ui.add(egui::TextEdit::singleline(&mut self.s.fb.project).desired_width(fw).hint_text("my-sumi-chart"));
+                                ui.end_row();
+                                ui.label(t("ウェブ API キー", "Web API key"));
+                                ui.add(egui::TextEdit::singleline(&mut self.s.fb.api_key).password(true).desired_width(fw).hint_text(t("Firebase のプロジェクトの設定にある値", "From Firebase project settings")));
+                                ui.end_row();
+                                if before != self.s.fb {
+                                    self.s.fb_session = None;
+                                    self.sync_reset();
+                                }
                             }
                             ui.label(t("アカウント", "Account"));
-                            match self.s.fb_session.clone() {
+                            match self.session().cloned() {
                                 Some(sess) => {
-                                    ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(cell);
+                                        ui.horizontal_wrapped(|ui| {
                                         ui.label(egui::RichText::new(&sess.email).strong());
                                         if ui.button(t("ログアウト", "Sign out")).clicked() {
-                                            self.s.fb_session = None;
-                                            crate::set_session_cookie("");
+                                            let b = self.s.sync_backend;
+                                            *self.session_slot(b) = None;
+                                            if !supa {
+                                                crate::set_session_cookie("");
+                                            }
                                             self.sync_status.clear();
                                         }
+                                        if !supa && ui.button(t("UID をコピー", "Copy UID")).on_hover_text(t("Yahoo の中継を使ってよい人として、functions/.env の ALLOWED_UIDS に書きます", "For ALLOWED_UIDS in functions/.env (who may use the Yahoo relay)")).clicked() {
+                                            ui.ctx().copy_text(sess.uid.clone());
+                                        }
+                                        });
                                     });
                                     ui.end_row();
                                 }
@@ -3246,7 +3538,8 @@ impl App {
                                         ui.add(egui::TextEdit::singleline(&mut self.fb_email).desired_width(fw).hint_text(t("メールアドレス", "Email")));
                                         ui.add(egui::TextEdit::singleline(&mut self.fb_password).password(true).desired_width(fw).hint_text(t("パスワード(6文字以上)", "Password (6+ chars)")));
                                         ui.horizontal(|ui| {
-                                            let ok = !self.auth_busy && self.s.fb.ready() && self.fb_email.contains('@') && self.fb_password.len() >= 6;
+                                            let ready = if supa { self.s.sb.ready() } else { self.s.fb.ready() };
+                                            let ok = !self.auth_busy && ready && self.fb_email.contains('@') && self.fb_password.len() >= 6;
                                             let mut go = None;
                                             if ui.add_enabled(ok, egui::Button::new(t("ログイン", "Sign in"))).clicked() {
                                                 go = Some(false);
@@ -3257,9 +3550,13 @@ impl App {
                                             if let Some(signup) = go {
                                                 self.auth_busy = true;
                                                 self.auth_status.clear();
-                                                self.net.sign_in(&self.s.fb, &self.fb_email, &self.fb_password, signup);
                                                 // パスワードは覚えない(ログインの印だけを端末に残す)
-                                                self.fb_password.clear();
+                                                let pass = std::mem::take(&mut self.fb_password);
+                                                if supa {
+                                                    self.net.supa_sign_in(&self.s.sb, &self.fb_email, &pass, signup);
+                                                } else {
+                                                    self.net.sign_in(&self.s.fb, &self.fb_email, &pass, signup);
+                                                }
                                             }
                                         });
                                     });
@@ -3276,27 +3573,35 @@ impl App {
                                 self.sync_reset();
                                 self.sync_next = ui.input(|i| i.time) + 3.0;
                             }
-                            ui.label(t("合言葉", "Key"));
+                            ui.label(t("接続の合言葉", "Server key"));
                             ui.add(egui::TextEdit::singleline(&mut self.s.sync_key).password(true).desired_width(fw).hint_text(t("サーバーを --key 付きで動かした場合だけ", "only if the server runs with --key")));
                             ui.end_row();
                         }
                         ui.label(t("自動", "Automatic"));
                         let mut auto = !self.s.sync_manual_only;
-                        if ui.checkbox(&mut auto, t("変えたら送り、ほかの端末の変更を受け取る", "Push my changes and pull others'")).changed() {
+                        let text = if cell < 300.0 { t("変更を送り合う", "Sync changes") } else { t("変えたら送り、ほかの端末の変更を受け取る", "Push my changes and pull others'") };
+                        if ui.checkbox(&mut auto, text).changed() {
                             self.s.sync_manual_only = !auto;
                             self.sync_pulled = false;
                             self.sync_next = 0.0;
                         }
                         ui.end_row();
+                        ui.label(t("暗号化", "Encryption"));
+                        self.seal_ui(ui, &th, fw, cell, &mut do_push);
+                        ui.end_row();
                         ui.label(t("手動", "Manual"));
-                        ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(cell);
+                            ui.horizontal_wrapped(|ui| {
                             let ok = !self.sync_busy && self.sync_target().is_some();
-                            if ui.add_enabled(ok, egui::Button::new(t("この端末で上書き", "Overwrite with this device"))).clicked() {
+                            // 開けない中身を、うっかり上書きしない(作り直すときは、上の「暗号化」から)
+                            if ui.add_enabled(ok && self.sync_lock != Lock::NeedPass, egui::Button::new(t("この端末で上書き", "Overwrite with this device"))).clicked() {
                                 do_push = true;
                             }
                             if ui.add_enabled(ok, egui::Button::new(t("同期先から取り直す", "Reload from sync"))).clicked() {
                                 do_pull = true;
                             }
+                        });
                         });
                         ui.end_row();
                         if !self.s.sync_backup.is_empty() {
@@ -3314,8 +3619,14 @@ impl App {
                     }
                     ui.add_space(6.0);
                     note(ui, t("同期されるもの: 画面の並び・銘柄・時間足・指標と色・銘柄リスト・描画・アラート・自作スクリプト・配色。", "Synced: layout, symbols, timeframes, indicators and colors, watchlists, drawings, alerts, scripts, theme."));
-                    note(ui, t("同期されないもの: この欄の内容・AI の APIキー・ロット計算の残高や設定(端末ごとに持ちます)。", "Not synced: this tab, the AI API key and the lot calculator settings (kept per device)."));
+                    note(ui, t("同期されないもの: この欄の内容・暗号の合言葉・AI の APIキー・ロット計算の残高や設定(端末ごとに持ちます)。", "Not synced: this tab, the passphrase, the AI API key and the lot calculator settings (kept per device)."));
                     note(ui, t("2台で同時に変えても、線・指標・リストの銘柄などは項目ごとにまとめるので、両方の変更が残ります。同じ所を違う値にした場合は、あとから送った端末の値になります。", "Changes from several devices are merged item by item (drawings, indicators, symbols), so both survive. If both change the same setting, the later push wins."));
+                    if self.s.sync_backend == 0 && (crate::open_page() || (self.s.sync_url.trim().starts_with("http://") && !crate::local_url(&self.s.sync_url))) {
+                        note(ui, t("http:// のサーバーとの通信は暗号化されません。上の「暗号化」を使うと、同期の中身は読まれなくなります。", "Traffic to an http:// server is not encrypted. Turn on Encryption above to keep the synced data unreadable."));
+                    }
+                    if self.s.sync_backend == 2 {
+                        note(ui, t("Supabase は自分のプロジェクトです。先に supabase/sumi_sync.sql を SQL Editor で1回実行してください。データは自分のアカウントだけが読み書きできます。", "Supabase is your own project. Run supabase/sumi_sync.sql once in its SQL editor first. Only your account can read or write your data."));
+                    }
                     if self.s.sync_backend == 1 {
                         note(ui, t("Firebase は自分のプロジェクトです。データは自分のアカウントだけが読み書きできます(Firestore のルール)。", "Firebase is your own project; only your account can read or write your data (Firestore rules)."));
                     }
@@ -3360,6 +3671,9 @@ impl App {
                     });
                     ui.add_space(6.0);
                     note(ui, t("Anthropic の Claude API を、あなた自身のAPIキーで使います(料金は Anthropic からあなたに請求されます)。キーは platform.claude.com で発行できます。", "Uses Anthropic's Claude API with your own key (billed to you by Anthropic). Create a key at platform.claude.com."));
+                    if crate::open_page() {
+                        ui.label(egui::RichText::new(t("この画面は http:// で開いているので、ここには API キーを入れないでください。", "This page is open over http://. Do not enter your API key here.")).color(th.accent).size(11.5));
+                    }
                     note(ui, t("キーはこの端末の設定ファイルにそのまま保存され、同期では送りません。共用のパソコンでは入れないでください。", "The key is stored as plain text in this device's settings and is never synced. Do not enter it on a shared computer."));
                     note(ui, t("質問を送るときだけ、質問文と(選んだ場合は)今のチャートの直近120本・指標の値が api.anthropic.com に送られます。", "Only when you send a question, its text and (if ticked) the last 120 bars and indicator values go to api.anthropic.com."));
                 }
@@ -4191,6 +4505,26 @@ mod tests {
         assert!(crossed(Some(101.0), 100.0, 100.0));
         assert!(crossed(Some(101.0), 99.0, 100.0));
         assert!(!crossed(Some(101.0), 102.0, 100.0));
+    }
+
+    /// 暗号化を知らない前の版は、包みを「全部消された設定」と取り違えず、読めないと言って止まる
+    #[test]
+    fn older_apps_stop_at_encrypted_data() {
+        let base = App::default_doc();
+        let boxed = crate::seal::Seal::create("ひみつの合言葉です").unwrap().wrap(&base).unwrap();
+        let stops = |v: Value| serde_json::from_value::<Saved>(v).is_err();
+        assert!(stops(boxed.clone()));
+        let mut local = base.clone();
+        for step in 0..4 {
+            match step {
+                1 => local["panes"][0]["symbol"] = json!("BINANCE:ETHUSDT"),
+                2 => local["lists"].as_array_mut().unwrap().truncate(1),
+                3 => local["tz_min"] = json!(60),
+                _ => {}
+            }
+            assert!(stops(crate::merge::merge3(&base, &local, &boxed)), "{step}");
+            assert!(stops(crate::merge::merge3(&base, &boxed, &local)), "{step}");
+        }
     }
 
     #[test]

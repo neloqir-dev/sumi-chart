@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use crate::cloud::{self, FbConfig, Pre, Session};
+use crate::supa::{self, SbConfig};
 
 pub enum NetMsg {
     /// 同期データを受け取った: (版の印, 中身)。Ok(None) は置き場にまだ何もない
@@ -11,10 +12,10 @@ pub enum NetMsg {
     Pulled(u64, Result<Option<(String, Value)>, String>),
     /// 送れた(新しい版の印)・ほかの端末が先に書いていた・失敗
     Pushed(u64, Result<String, PushErr>),
-    /// Firebase にログインした・トークンを取り直した
-    Auth(Result<Session, String>),
+    /// ログインした・トークンを取り直した。先頭は同期先の種類(1 = Firebase、2 = Supabase)
+    Auth(u8, Result<Session, String>),
     /// ログインが切れていて、トークンを取り直せない(もう一度ログインしてもらう)
-    AuthLost(String),
+    AuthLost(u8, String),
     /// アラートの通知先に送った結果
     Hook(Result<(), String>),
     /// ブラウザ版: 配っている場所に置かれた Firebase の設定(firebase-config.json)
@@ -40,6 +41,13 @@ pub enum Target {
     Serve { url: String, key: String },
     /// Firebase(Firestore)
     Fire { cfg: FbConfig, session: Session },
+    /// Supabase(Postgres の表)
+    Supa { cfg: SbConfig, session: Session },
+}
+
+/// 印だけ、または書いた行が返ってきたか
+fn supa_body(r: &ehttp::Response) -> Value {
+    serde_json::from_slice(&r.bytes).unwrap_or(Value::Null)
 }
 
 pub struct Net {
@@ -156,6 +164,17 @@ impl Net {
                     }
                 });
             }
+            Target::Supa { cfg, session } => {
+                let mut req = ehttp::Request::get(cfg.read_url(&session.uid));
+                cfg.headers(&mut req, Some(&session));
+                self.fetch(req, move |res| {
+                    NetMsg::Pulled(gen, match res {
+                        Err(e) => Err(e),
+                        Ok(r) if !r.ok => Err(supa::table_error(&supa_body(&r), r.status)),
+                        Ok(r) => supa::read(&supa_body(&r)),
+                    })
+                });
+            }
         }
     }
 
@@ -200,7 +219,70 @@ impl Net {
                     })
                 });
             }
+            Target::Supa { cfg, session } => self.push_supa(cfg, session, expect, force, &data),
         }
+    }
+
+    /// Supabase の行を書く。前に読んだ印のままの行だけを書きかえる(無いはずなら足すだけ)
+    fn push_supa(&self, cfg: &SbConfig, session: &Session, expect: Option<&str>, force: bool, data: &Value) {
+        let gen = self.sync_gen;
+        let rev = format!("{:016x}", crate::rand_u64());
+        let body = supa::row(&session.uid, &rev, data).to_string().into_bytes();
+        let (url, prefer, method) = match expect {
+            _ if force => (cfg.insert_url(), "return=representation,resolution=merge-duplicates", ehttp::Method::POST),
+            Some(old) => (cfg.update_url(&session.uid, old), "return=representation", ehttp::Method::PATCH),
+            None => (cfg.insert_url(), "return=representation", ehttp::Method::POST),
+        };
+        let mut req = ehttp::Request::post(url, body);
+        req.method = method;
+        cfg.headers(&mut req, Some(session));
+        req.headers.insert("Prefer", prefer);
+        self.fetch(req, move |res| {
+            NetMsg::Pushed(gen, match res {
+                Err(e) => Err(PushErr::Other(e)),
+                Ok(r) => {
+                    let v = supa_body(&r);
+                    match v.as_array() {
+                        // 印の違う行は書きかわらず、空で返る
+                        Some(rows) if r.ok && rows.is_empty() => Err(PushErr::Conflict),
+                        Some(_) if r.ok => Ok(rev),
+                        // もう行がある
+                        _ if v["code"] == "23505" => Err(PushErr::Conflict),
+                        _ => Err(PushErr::Other(supa::table_error(&v, r.status))),
+                    }
+                }
+            })
+        });
+    }
+
+    /// Supabase にログインする(signup なら新しく登録する)
+    pub fn supa_sign_in(&self, cfg: &SbConfig, email: &str, password: &str, signup: bool) {
+        let body = json!({ "email": email.trim(), "password": password }).to_string().into_bytes();
+        let mut req = ehttp::Request::post(if signup { cfg.signup_url() } else { cfg.token_url("password") }, body);
+        cfg.headers(&mut req, None);
+        self.supa_auth(req);
+    }
+
+    pub fn supa_refresh(&self, cfg: &SbConfig, session: &Session) {
+        let mut req = ehttp::Request::post(cfg.token_url("refresh_token"), json!({ "refresh_token": session.refresh_token }).to_string().into_bytes());
+        cfg.headers(&mut req, None);
+        self.supa_auth(req);
+    }
+
+    fn supa_auth(&self, req: ehttp::Request) {
+        self.fetch(req, |res| {
+            let r = match res {
+                Err(e) => return NetMsg::Auth(2, Err(e)),
+                Ok(r) => r,
+            };
+            let v = supa_body(&r);
+            if !r.ok {
+                let why = supa::auth_error(&v, r.status);
+                return if supa::auth_lost(&v) { NetMsg::AuthLost(2, why) } else { NetMsg::Auth(2, Err(why)) };
+            }
+            // 登録できたが、確認メールを開くまでログインの印は来ない
+            NetMsg::Auth(2, supa::session(&v, crate::now_ms()).ok_or_else(|| crate::t("確認メールを送りました。メールのリンクを開いてから、ログインしてください", "Check your email, open the link, then sign in").into()))
+        });
     }
 
     /// Firebase にログインする(signup なら新しく登録する)
@@ -209,7 +291,7 @@ impl Net {
         let mut req = ehttp::Request::post(cfg.auth_url(if signup { "signUp" } else { "signInWithPassword" }), body);
         req.headers.insert("Content-Type", "application/json");
         self.fetch(req, |res| {
-            NetMsg::Auth(match res {
+            NetMsg::Auth(1, match res {
                 Err(e) => Err(e),
                 Ok(r) => {
                     let v: Value = serde_json::from_slice(&r.bytes).unwrap_or(Value::Null);
@@ -229,10 +311,10 @@ impl Net {
             if let Ok(r) = &res {
                 let v: Value = serde_json::from_slice(&r.bytes).unwrap_or(Value::Null);
                 if !r.ok && cloud::auth_lost(&v) {
-                    return NetMsg::AuthLost(cloud::auth_error(&v, r.status));
+                    return NetMsg::AuthLost(1, cloud::auth_error(&v, r.status));
                 }
             }
-            NetMsg::Auth(match res {
+            NetMsg::Auth(1, match res {
                 Err(e) => Err(e),
                 Ok(r) => {
                     let v: Value = serde_json::from_slice(&r.bytes).unwrap_or(Value::Null);

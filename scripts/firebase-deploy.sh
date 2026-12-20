@@ -12,6 +12,13 @@ PROJECT="${1:?プロジェクト ID を指定してください}"
 ONLY="hosting,firestore:rules,functions"
 if [[ "${2:-}" == "--no-yahoo" ]]; then ONLY="hosting,firestore:rules"; fi
 
+# 中継を使ってよい人が決まっていなければ、先に知らせる(決まるまで、中継はだれにも応えない)
+if [[ "$ONLY" == *functions* ]] && ! grep -qsE '^ALLOWED_(UIDS|EMAILS)=.+' functions/.env; then
+  echo "注意: functions/.env に、Yahoo の中継を使ってよい人がまだ書かれていません。株・FX の値段は出ません。"
+  echo "      置いたあとに登録して、「設定 → 同期」に出るユーザー UID を次のように書き、もう一度このスクリプトを動かしてください。"
+  echo "      ALLOWED_UIDS=ここにユーザー UID"
+fi
+
 echo "== ブラウザ版を作る"
 ./build-web.sh
 

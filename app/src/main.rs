@@ -10,6 +10,8 @@ mod files;
 mod merge;
 mod model;
 mod net;
+mod seal;
+mod supa;
 mod theme;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +47,25 @@ pub fn rand_u64() -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// この PC の中だけの URL か(暗号化していない http でも、外に出ない)
+pub fn local_url(u: &str) -> bool {
+    let Some(rest) = u.trim().strip_prefix("http://") else { return false };
+    let at = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if at.starts_with('[') { at.split_inclusive(']').next().unwrap_or("") } else { at.split(':').next().unwrap_or("") };
+    !at.contains('@') && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// ブラウザ版を、暗号化されない http:// で、ほかの端末から開いているか。
+/// 入れた鍵やパスワードを、途中で書きかえられたページに取られるおそれがある
+pub fn open_page() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Reflect::get(&js_sys::global(), &"isSecureContext".into()).ok().and_then(|v| v.as_bool()) == Some(false)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
 /// 描画とアラートの番号。JSON にしてもずれないよう 2^53 より小さくする
 pub fn rand_id() -> u64 {
     (rand_u64() >> 11).max(1)
@@ -76,6 +97,13 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let profile = args.iter().position(|a| a == "--profile").and_then(|i| args.get(i + 1)).map(|p| clean_profile(p)).unwrap_or_default();
     let (name, title) = if profile.is_empty() { ("sumi-chart".to_string(), "Sumi Chart".to_string()) } else { (format!("sumi-chart-{profile}"), format!("Sumi Chart — {profile}")) };
+    // 設定のファイルには API キーやログインの印が入るので、この PC のほかの利用者からは開けないようにする
+    #[cfg(unix)]
+    if let Some(dir) = eframe::storage_dir(&name) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]).with_min_inner_size([420.0, 320.0]).with_title(title),
         ..Default::default()
