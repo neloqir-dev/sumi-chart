@@ -21,6 +21,7 @@
 //! 付けない場合は、ほかのサイトのページから勝手に読み書きされないよう、開いているページの場所(Origin)と
 //! 開いた名前(Host)を確かめる。
 
+mod clock;
 mod mt5;
 
 use std::io::Read;
@@ -223,10 +224,10 @@ fn main() {
         Some(t) => {
             println!("MT5 を見つけました: {}", t.display());
             let store = mt5.clone();
-            std::thread::spawn(move || {
-                println!("{}", mt5::install(&t));
-                mt5::file_bridge(store, t.join("MQL5").join("Files"));
-            });
+            let files = t.join("MQL5").join("Files");
+            // 入れ替えのコンパイルを待たずにつなぐ(前の版の EA とも話せる)
+            std::thread::spawn(move || println!("{}", mt5::install(&t)));
+            std::thread::spawn(move || mt5::file_bridge(store, files));
         }
         None => println!("MT5 は見つかりませんでした(--mt5 <MT5 のデータフォルダ> で指定できます)"),
     }

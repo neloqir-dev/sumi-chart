@@ -3,6 +3,7 @@
 //! 足のデータ・銘柄の一覧・現在値を送ってくる。アプリは /mt5/bars などで受け取る。
 //! 受け取った足はファイルにも残すので、MT5 を閉じていても前に見た分は表示できる。
 
+use crate::clock::{self, Rule};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
@@ -27,6 +28,14 @@ struct Series {
     tried: Option<Instant>,
     /// 最後に読み書きした時(しばらく使っていないものをメモリから外すため)
     used: Option<Instant>,
+    /// 時刻をどの夏時間の決まりで UTC に直してあるか。None は、MT5 側が「今の時差」を引いただけのもの
+    clock: Option<Rule>,
+    /// clock が None のとき、その「今」がいつか(UTCのミリ秒)
+    asked: i64,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 pub struct Store {
@@ -45,6 +54,14 @@ pub struct Store {
     fine_full: bool,
     /// 一括取り寄せで同時に頼む数
     at_once: usize,
+    /// 業者の夏時間の決まり(まだ分からなければ None)
+    clock: Option<Rule>,
+    /// MT5 側が引いている時差(ミリ秒)。送ってこない版なら None
+    off: Option<i64>,
+    /// 業者の冬の時差(ミリ秒)
+    base: Option<i64>,
+    /// 決まりを最後に見分けようとした時
+    looked: Option<Instant>,
 }
 
 const FINE: [&str; 3] = ["M1", "M3", "M5"];
@@ -151,6 +168,25 @@ impl Series {
         }
     }
 
+    /// 持っている足の時刻を、その決まりの UTC に直す
+    fn set_clock(&mut self, rule: Rule) {
+        if self.clock == Some(rule) {
+            return;
+        }
+        self.flatten();
+        let (was, asked) = (self.clock, self.asked);
+        for b in self.bars.iter_mut() {
+            b.0 = match was {
+                Some(old) => rule.from_wall(old.wall(b.0)),
+                None => rule.from_ea(b.0, rule.extra(asked)),
+            };
+        }
+        self.bars.sort_by_key(|b| b.0);
+        self.bars.dedup_by_key(|b| b.0);
+        self.clock = Some(rule);
+        self.dirty |= !self.bars.is_empty();
+    }
+
     fn oldest(&self) -> Option<i64> {
         self.older.last().or(self.bars.first()).map(|b| b.0)
     }
@@ -169,26 +205,106 @@ fn ask_from(tf: &str, last_ms: Option<i64>) -> i64 {
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
         let bulk = Self::load_bulk(&dir);
-        let fine_full = std::fs::read_to_string(dir.join("settings.txt")).is_ok_and(|s| s.lines().any(|l| l.trim() == "fine_full=1"));
-        let mut st = Store { dir, series: HashMap::new(), wants: HashMap::new(), warm: HashMap::new(), want_quotes: HashMap::new(), quotes: HashMap::new(), symbols: Vec::new(), ea_seen: None, bulk, fine_full, at_once: BULK_AT_ONCE, swept: None };
+        let set = std::fs::read_to_string(dir.join("settings.txt")).unwrap_or_default();
+        let fine_full = set.lines().any(|l| l.trim() == "fine_full=1");
+        let clock = set.lines().find_map(|l| l.trim().strip_prefix("clock=")).and_then(Rule::parse);
+        let base = set.lines().find_map(|l| l.trim().strip_prefix("base=")).and_then(|x| x.parse::<i64>().ok()).map(|s| s * 1000);
+        let mut st = Store { clock, off: None, base, looked: None, dir, series: HashMap::new(), wants: HashMap::new(), warm: HashMap::new(), want_quotes: HashMap::new(), quotes: HashMap::new(), symbols: Vec::new(), ea_seen: None, bulk, fine_full, at_once: BULK_AT_ONCE, swept: None };
         if let Ok(txt) = std::fs::read_to_string(st.dir.join("symbols.txt")) {
             st.apply_symbols(&txt);
+        }
+        if st.clock.is_none() {
+            st.look_on_disk();
         }
         st
     }
 
     fn set_fine_full(&mut self, on: bool) {
         self.fine_full = on;
+        self.save_settings();
+    }
+
+    fn save_settings(&self) {
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ = std::fs::write(self.dir.join("settings.txt"), format!("fine_full={}\n", on as u8));
+        let clock = self.clock.map(|r| format!("clock={}\n", r.name())).unwrap_or_default();
+        let base = self.base.map(|b| format!("base={}\n", b / 1000)).unwrap_or_default();
+        let _ = std::fs::write(self.dir.join("settings.txt"), format!("fine_full={}\n{clock}{base}", self.fine_full as u8));
+    }
+
+    /// 前に保存した足から、業者の夏時間の決まりを知る
+    fn look_on_disk(&mut self) {
+        let names: Vec<String> = std::fs::read_dir(&self.dir).map(|d| d.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default();
+        // 1度見分けたあとなら、どのファイルの先頭にも番号が入っている
+        for n in names.iter().filter(|n| n.ends_with(".bin")) {
+            let mut one = [0u8; 1];
+            if std::fs::File::open(self.dir.join(n)).and_then(|mut f| f.read_exact(&mut one)).is_ok() {
+                if let Some(r) = Rule::from_code(one[0] >> 1) {
+                    self.clock = Some(r);
+                    return self.save_settings();
+                }
+            }
+        }
+        for n in &names {
+            let Some((sym, tf)) = n.strip_suffix(".bin").and_then(|x| x.rsplit_once('@')) else { continue };
+            if tf == "H1" && clock::is_fx(sym) && !sym.contains('~') {
+                let (sym, tf) = (sym.to_string(), tf.to_string());
+                self.look(&sym, &tf);
+                self.release(&(sym, tf));
+            }
+            if self.clock.is_some() {
+                return;
+            }
+        }
+    }
+
+    /// 為替の1時間以下の足から、業者の夏時間の決まりを見分ける。分かったら、持っている足をすべて直す
+    /// (ファイルにあるものは、次に読むときに直す)
+    fn look(&mut self, sym: &str, tf: &str) {
+        let s = self.series(sym, tf);
+        s.flatten();
+        let times: Vec<i64> = s.bars.iter().map(|b| b.0).collect();
+        let Some(rule) = clock::detect(&times) else { return };
+        println!("MT5 の業者の夏時間: {}", match rule {
+            Rule::Fixed => "なし(1年じゅう同じ時差)",
+            Rule::Us => "米国と同じ日に切り替わる",
+            Rule::Eu => "欧州と同じ日に切り替わる",
+        });
+        self.clock = Some(rule);
+        self.learn_base(now_ms());
+        self.save_settings();
+        for s in self.series.values_mut() {
+            s.set_clock(rule);
+        }
+    }
+
+    /// MT5 側が引いている時差から、業者の冬の時差を知る。切り替わりの前後は、
+    /// 業者の時計がもう変わったのか分からないので、前に知ったものを使う
+    fn learn_base(&mut self, now: i64) {
+        let (Some(r), Some(off)) = (self.clock, self.off) else { return };
+        let fits = self.base.is_some_and(|b| [0, clock::HOUR].contains(&(off - b)));
+        let base = off - r.extra(now);
+        if (!fits || !r.near_switch(now)) && self.base != Some(base) {
+            self.base = Some(base);
+            self.save_settings();
+        }
+    }
+
+    /// MT5 側が、冬の時差より余計に引いている分
+    fn shift(&self, r: Rule, now: i64) -> i64 {
+        match (self.off, self.base) {
+            (Some(off), Some(base)) if r != Rule::Fixed => off - base,
+            _ => r.extra(now),
+        }
+    }
+
+    /// MT5 側の数え方(今の時差を引いただけ)での時刻
+    fn ea_time(&self, t: i64) -> i64 {
+        self.clock.map_or(t, |r| r.to_ea(t, self.shift(r, now_ms())))
     }
 
     /// 細かい足を直近だけにするときの、取る範囲の始まり(UTCのミリ秒)
     fn floor(&self, tf: &str) -> Option<i64> {
-        (!self.fine_full && FINE.contains(&tf)).then(|| {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-            now - FINE_DAYS * 86_400_000
-        })
+        (!self.fine_full && FINE.contains(&tf)).then(|| now_ms() - FINE_DAYS * 86_400_000)
     }
 
     /// MT5 に伝える「最古まで済み」。細かい足は、決めた範囲まで届いていれば済みとする
@@ -239,7 +355,7 @@ impl Store {
             return s.complete;
         }
         let mut one = [0u8; 1];
-        std::fs::File::open(self.dir.join(file_name(sym, tf))).and_then(|mut f| f.read_exact(&mut one)).is_ok() && one[0] == 1
+        std::fs::File::open(self.dir.join(file_name(sym, tf))).and_then(|mut f| f.read_exact(&mut one)).is_ok() && one[0] & 1 == 1
     }
 
     /// 一括取り寄せを始める。時間足の長い順(全銘柄の日足が先にそろう)に並べる
@@ -366,9 +482,9 @@ impl Store {
             if self.wants.contains_key(&k) {
                 continue; // 画面に出ているので、もう頼んである
             }
-            let s = self.series(&k.0, &k.1);
-            let (first, last) = (s.older.last().or(s.bars.first()).map(|b| b.0 / 1000).unwrap_or(0), ask_from(&k.1, s.bars.last().map(|b| b.0)));
-            out.push_str(&format!("B\t{}\t{}\t{last}\t{first}\t{}\t10\n", k.0, k.1, s.complete as u8));
+            let complete = self.series(&k.0, &k.1).complete;
+            let (first, last) = self.span(&k.0, &k.1);
+            out.push_str(&format!("B\t{}\t{}\t{last}\t{first}\t{}\t10\n", k.0, k.1, complete as u8));
         }
     }
 
@@ -392,15 +508,26 @@ impl Store {
         self.ea_seen.is_some_and(|t| t.elapsed().as_secs() < ALIVE_SECS)
     }
 
+    /// MT5 に伝える、持っている最古と最新の足の時刻(MT5 側の数え方の秒。まだ無ければ 0)
+    fn span(&mut self, sym: &str, tf: &str) -> (i64, i64) {
+        let s = self.series(sym, tf);
+        let (first, last) = (s.oldest(), s.bars.last().map(|b| b.0));
+        (first.map_or(0, |t| self.ea_time(t) / 1000), ask_from(tf, last.map(|t| self.ea_time(t))))
+    }
+
     /// なければファイルから読む
     fn series(&mut self, sym: &str, tf: &str) -> &mut Series {
         let key = (sym.to_string(), tf.to_string());
         let dir = self.dir.clone();
+        let clock = self.clock;
         let s = self.series.entry(key).or_insert_with(|| {
-            let mut s = Series::default();
-            if let Ok(raw) = std::fs::read(dir.join(file_name(sym, tf))) {
+            let path = dir.join(file_name(sym, tf));
+            let saved = path.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+            let mut s = Series { asked: saved.unwrap_or_else(now_ms), ..Default::default() };
+            if let Ok(raw) = std::fs::read(&path) {
                 if raw.len() >= 1 && (raw.len() - 1) % 48 == 0 {
-                    s.complete = raw[0] == 1;
+                    s.complete = raw[0] & 1 == 1;
+                    s.clock = Rule::from_code(raw[0] >> 1);
                     s.bars = raw[1..]
                         .chunks_exact(48)
                         .map(|c| {
@@ -409,6 +536,10 @@ impl Store {
                         })
                         .collect();
                 }
+            }
+            // 直す前の版が保存したものは、ここで直す
+            if let Some(r) = clock {
+                s.set_clock(r);
             }
             s
         });
@@ -427,7 +558,7 @@ impl Store {
     fn save(dir: &PathBuf, sym: &str, tf: &str, s: &mut Series) {
         s.flatten();
         let mut raw = Vec::with_capacity(1 + s.bars.len() * 48);
-        raw.push(s.complete as u8);
+        raw.push(s.complete as u8 | s.clock.map_or(0, Rule::code) << 1);
         for (t, v) in &s.bars {
             raw.extend_from_slice(&t.to_le_bytes());
             for x in v {
@@ -470,7 +601,14 @@ impl Store {
         }
     }
 
+    /// add の時刻は、MT5 側が「今の時差」を引いただけのもの
     fn push(&mut self, sym: &str, tf: &str, mut add: Vec<Bar>, done: bool) {
+        if let Some(r) = self.clock {
+            let shift = self.shift(r, now_ms());
+            for b in add.iter_mut() {
+                b.0 = r.from_ea(b.0, shift);
+            }
+        }
         add.sort_by_key(|b| b.0);
         add.dedup_by_key(|b| b.0);
         let dir = self.dir.clone();
@@ -508,6 +646,11 @@ impl Store {
         if s.dirty && (done || s.saved.is_none_or(|t| t.elapsed().as_secs() >= gap)) {
             Self::save(&dir, sym, tf, s);
         }
+        // 業者の夏時間がまだ分からなければ、為替の足が届いたときに見分ける
+        if self.clock.is_none() && !slow(tf) && clock::is_fx(sym) && self.looked.is_none_or(|t| t.elapsed().as_secs() >= 20) {
+            self.looked = Some(Instant::now());
+            self.look(sym, tf);
+        }
     }
 
     /// MT5 側に伝える「欲しいもの」。1行に1つ、タブ区切り
@@ -522,8 +665,7 @@ impl Store {
         let mut out = String::new();
         for (sym, tf) in keys {
             let done = self.done_flag(&sym, &tf);
-            let s = self.series(&sym, &tf);
-            let (first, last) = (s.oldest().map(|t| t / 1000).unwrap_or(0), ask_from(&tf, s.bars.last().map(|b| b.0)));
+            let (first, last) = self.span(&sym, &tf);
             out.push_str(&format!("B\t{sym}\t{tf}\t{last}\t{first}\t{done}\n"));
         }
         // 裏での取り寄せ: 過去がまだ揃っていないか、30秒以上更新していないものを、毎回2つずつ順番に。
@@ -541,9 +683,8 @@ impl Store {
         cand.sort_by_key(|c| c.1);
         for (k, _) in cand.into_iter().take(2) {
             let done = self.done_flag(&k.0, &k.1);
-            let s = self.series(&k.0, &k.1);
-            s.tried = Some(Instant::now());
-            let (first, last) = (s.oldest().map(|t| t / 1000).unwrap_or(0), ask_from(&k.1, s.bars.last().map(|b| b.0)));
+            self.series(&k.0, &k.1).tried = Some(Instant::now());
+            let (first, last) = self.span(&k.0, &k.1);
             out.push_str(&format!("B\t{}\t{}\t{last}\t{first}\t{done}\t2\n", k.0, k.1));
         }
         self.bulk_step(&mut out);
@@ -609,7 +750,11 @@ impl Store {
             Some("push") => {
                 if let (Some(sym), Some(tf)) = (h.next(), h.next()) {
                     if !sym.is_empty() && TFS.contains(&tf) {
-                        self.apply_push(sym, tf, body, h.next() == Some("1"));
+                        let done = h.next() == Some("1");
+                        // MT5 側が引いた時差(秒)。前の版は送ってこない
+                        self.off = h.next().and_then(|x| x.trim().parse::<i64>().ok()).map(|s| s * 1000);
+                        self.learn_base(now_ms());
+                        self.apply_push(sym, tf, body, done);
                     }
                 }
             }
@@ -643,14 +788,16 @@ const BRIDGE_SRC: &str = include_str!("../../mt5/SumiBridge.mq5");
 pub fn install(terminal: &std::path::Path) -> String {
     let experts = terminal.join("MQL5").join("Experts");
     let (src, ex5) = (experts.join("SumiBridge.mq5"), experts.join("SumiBridge.ex5"));
-    let same = std::fs::read_to_string(&src).is_ok_and(|s| s == BRIDGE_SRC);
-    if same && ex5.exists() {
+    let was = std::fs::read(&src).ok();
+    if was.as_deref() == Some(BRIDGE_SRC.as_bytes()) && ex5.exists() {
         return "SumiBridge は MT5 に入っています".into();
     }
     if std::fs::create_dir_all(&experts).and_then(|_| std::fs::write(&src, BRIDGE_SRC)).is_err() {
         return format!("SumiBridge.mq5 を {} に書けませんでした", experts.display());
     }
-    let _ = std::fs::remove_file(&ex5);
+    // 前の版は、新しい版ができるまで取っておく(コンパイルできなかったときに、MT5 から EA が消えないように)
+    let keep = experts.join("SumiBridge.ex5.old");
+    let kept = std::fs::rename(&ex5, &keep).is_ok();
     // Mac 版は、MT5 に付いている Wine で MetaEditor を動かしてコンパイルする
     let wine = PathBuf::from("/Applications/MetaTrader 5.app/Contents/SharedSupport/wine/bin/wine");
     let prefix = terminal.ancestors().nth(3).map(PathBuf::from);
@@ -661,18 +808,43 @@ pub fn install(terminal: &std::path::Path) -> String {
             c
         }
         (false, _, true) if cfg!(windows) => std::process::Command::new(terminal.join("metaeditor64.exe")),
-        _ => return "SumiBridge.mq5 を MT5 に置きました。MetaEditor で開いてコンパイル(F7)してください".into(),
+        _ => {
+            if kept {
+                let _ = std::fs::rename(&keep, &ex5);
+            }
+            return "SumiBridge.mq5 を MT5 に置きました。MetaEditor で開いてコンパイル(F7)してください".into();
+        }
     };
     // Wine はコンパイルのついでに裏の世話役(wineserver)を残し、MT5 もそれを使う。
     // sumi-serve と同じ組のままだと、sumi-serve を止めたときに MT5 まで落ちるので切り離す
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let _ = cmd.current_dir(terminal).arg("/compile:MQL5\\Experts\\SumiBridge.mq5").arg("/log:MQL5\\Experts\\SumiBridge.log").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    if ex5.exists() {
-        "SumiBridge を MT5 に入れてコンパイルしました".into()
-    } else {
-        "SumiBridge.mq5 を MT5 に置きましたが、コンパイルできませんでした。MetaEditor で開いてコンパイル(F7)してください".into()
+    let _ = cmd.current_dir(terminal).arg("/compile:MQL5\\Experts\\SumiBridge.mq5").arg("/log:MQL5\\Experts\\SumiBridge.log").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // MT5 の画面が固まっていると、MetaEditor は返事を待って終わらない。ふだんは数秒なので、1分であきらめる
+    if let Ok(mut child) = cmd.spawn() {
+        let start = Instant::now();
+        while child.try_wait().is_ok_and(|s| s.is_none()) {
+            if start.elapsed().as_secs() >= 60 {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
+    if ex5.exists() {
+        let _ = std::fs::remove_file(&keep);
+        return "SumiBridge を MT5 に入れてコンパイルしました。MT5 を再起動すると新しい版に替わります".into();
+    }
+    if kept {
+        // 前の版に戻す。ソースも戻しておくと、次に起動したときにもう一度試す
+        let _ = std::fs::rename(&keep, &ex5);
+        if let Some(w) = was {
+            let _ = std::fs::write(&src, w);
+        }
+        return "SumiBridge の新しい版をコンパイルできませんでした(前の版のまま動きます)。MT5 を再起動してから、sumi-serve を起動し直してください".into();
+    }
+    "SumiBridge.mq5 を MT5 に置きましたが、コンパイルできませんでした。MetaEditor で開いてコンパイル(F7)してください".into()
 }
 
 /// ファイル経由の橋渡し。MT5 の MQL5/Files/SumiBridge を見張り続ける(戻らない)。
@@ -896,6 +1068,95 @@ mod tests {
         st.push("X", "H4", vec![b(4 * H, 2.0, 5.0), b(8 * H, 2.0, 1.0)], false);
         assert_eq!(times(&mut st, "H4"), [(0, 3.0), (4, 5.0), (8, 1.0)]);
         assert_eq!((ask_from("H1", Some(7_200_000)), ask_from("D1", Some(7_200_000)), ask_from("D1", None)), (7200, 3500, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 前の版が保存した足も、届く足も、足ごとの夏冬の時差で直る。2度直したりしない
+    #[test]
+    fn summer_bars_are_put_right() {
+        const H: i64 = 3_600_000;
+        let dir = std::env::temp_dir().join(format!("sumi-mt5-summer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 米国式の業者の為替(1時間足、日曜 17:00 開始)。2025-01-05 22:00 UTC から60週
+        let us = Rule::Us;
+        let truth: Vec<i64> = (0..60 * 168).map(|h| 1_736_114_400_000 + h * H).filter(|t| {
+            let ny = t - if us.summer(*t) { 4 * H } else { 5 * H };
+            // 1970-01-04 17:00 が日曜の始まり
+            (ny - (3 * 24 + 17) * H).rem_euclid(168 * H) < 120 * H
+        }).collect();
+        let now = now_ms();
+        let ea: Vec<Bar> = truth.iter().map(|t| (us.to_ea(*t, us.extra(now)), [1.0, 1.0, 1.0, *t as f64, 1.0])).collect();
+        let right = |st: &mut Store, sym: &str, tf: &str| {
+            let s = st.series(sym, tf);
+            s.flatten();
+            !s.bars.is_empty() && s.bars.iter().all(|b| b.0 as f64 == b.1[3])
+        };
+        let mut st = Store::new(dir.clone());
+        // 株だけでは決められない。届いたまま残す
+        st.push("NVDA", "H1", ea[..3000].to_vec(), true);
+        assert!(st.clock.is_none() && !right(&mut st, "NVDA", "H1"));
+        // 為替が届くと分かり、先に持っていた株も直る
+        let mid = ea.len() - 7000;
+        st.push("EURUSD", "H1", ea[mid..].to_vec(), false);
+        assert_eq!(st.clock, Some(us));
+        assert!(right(&mut st, "NVDA", "H1") && right(&mut st, "EURUSD", "H1"));
+        // 続きの古い足は、MT5 側の数え方で頼み、直して足す
+        assert_eq!(st.span("EURUSD", "H1"), (ea[mid].0 / 1000, ea[ea.len() - 1].0 / 1000));
+        st.push("EURUSD", "H1", ea[..mid].to_vec(), true);
+        assert!(right(&mut st, "EURUSD", "H1") && st.series("EURUSD", "H1").bars.len() == ea.len());
+        st.release(&("NVDA".into(), "H1".into()));
+        // 起動し直しても、もう一度は直さない。設定の行が消えても、ファイルの印から分かる
+        st.set_fine_full(true);
+        for again in 0..2 {
+            let mut st = Store::new(dir.clone());
+            assert_eq!((st.clock, st.fine_full), (Some(us), again == 0));
+            assert!(right(&mut st, "NVDA", "H1") && right(&mut st, "EURUSD", "H1"));
+            assert!(st.complete_on_disk("EURUSD", "H1") && st.series("EURUSD", "H1").complete);
+            let _ = std::fs::remove_file(dir.join("settings.txt"));
+        }
+        // 業者の時計が暦より遅れて(早く)切り替わっても、引いた時差が届いていれば正しく直る
+        let (before, after) = (1_772_928_000_000 - 2 * H, 1_772_928_000_000 + 30 * H); // 2026-03-08 00:00 UTC の前後
+        assert!(!us.summer(before) && us.summer(after) && us.near_switch(before) && us.near_switch(after));
+        let mut st = Store::new(dir.clone());
+        (st.off, st.base) = (Some(2 * H), None);
+        st.learn_base(1_768_000_000_000); // 2026年1月
+        assert_eq!((st.base, st.shift(us, before)), (Some(2 * H), 0));
+        st.learn_base(after); // 暦はもう夏、業者はまだ冬の時差
+        assert_eq!((st.base, st.shift(us, after)), (Some(2 * H), 0));
+        st.off = Some(3 * H);
+        st.learn_base(after);
+        assert_eq!((st.base, st.shift(us, after)), (Some(2 * H), H));
+        // 業者を替えた
+        st.off = Some(-4 * H);
+        st.learn_base(after);
+        assert_eq!(st.base, Some(-5 * H));
+        assert_eq!(Store::new(dir.clone()).base, Some(-5 * H));
+        // MT5 側の文から時差を読む。前の版の文(時差なし)も読める
+        let july = 1_784_000_000 / 3600 * 3600;
+        let extra = us.extra(now) / 1000;
+        for off in [format!("\t{}", 7200 + extra), String::new()] {
+            let mut st = Store::new(dir.clone());
+            st.base = Some(2 * H);
+            st.apply_message(&format!("push\tGBPUSD\tH1\t0{off}\n{},1,2,0.5,1.5,9\n", july + 3600 - extra));
+            assert_eq!((st.off.is_some(), st.base), (!off.is_empty(), Some(2 * H)));
+            assert_eq!(st.series[&("GBPUSD".into(), "H1".into())].bars[0].0, july * 1000);
+            let _ = std::fs::remove_file(dir.join(file_name("GBPUSD", "H1")));
+        }
+        // 設定の行を手で書き換えると、その決まりで直し直す
+        std::fs::write(dir.join("settings.txt"), "clock=fixed\n").unwrap();
+        let mut st = Store::new(dir.clone());
+        let s = st.series("EURUSD", "H1");
+        assert!(s.bars.iter().all(|b| b.0 == us.wall(b.1[3] as i64)));
+        // 前の版の形(印なし)に戻したファイルも、起動のときに見分けて直す
+        for sym in ["NVDA", "EURUSD"] {
+            let s = &ea[..if sym == "NVDA" { 3000 } else { ea.len() }];
+            let mut s = Series { bars: s.to_vec(), complete: true, ..Default::default() };
+            Store::save(&dir, sym, "H1", &mut s);
+        }
+        let _ = std::fs::remove_file(dir.join("settings.txt"));
+        let mut st = Store::new(dir.clone());
+        assert_eq!(st.clock, Some(us));
+        assert!(right(&mut st, "NVDA", "H1") && right(&mut st, "EURUSD", "H1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

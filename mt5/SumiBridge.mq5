@@ -13,7 +13,7 @@
 //| 「チャートの最大バー数」を Unlimited にして MT5 を再起動します。     |
 //+------------------------------------------------------------------+
 #property copyright "Sumi Chart"
-#property version   "2.15"
+#property version   "2.16"
 #property description "Sumi Chart に足データを渡します。売買も通信もしません。"
 
 input int InpChunk           = 5000; // 1つのファイルに入れる足の数
@@ -269,7 +269,8 @@ bool TfOf(const string s, ENUM_TIMEFRAMES &tf)
   }
 
 //+------------------------------------------------------------------+
-//| 足を渡す(時刻は UTC の秒に直す)。done=true は「これより古い足は無い」 |
+//| 足を渡す(今の時差を引いた秒)。done=true は「これより古い足は無い」   |
+//| 夏と冬で時差が変わる分は、引いた時差を見て sumi-serve が足ごとに直す |
 //+------------------------------------------------------------------+
 bool SendRates(const string sym, const string tfname, MqlRates &r[], const int from, const int count, const bool done)
   {
@@ -282,7 +283,7 @@ bool SendRates(const string sym, const string tfname, MqlRates &r[], const int f
       StringAdd(body, IntegerToString(t) + "," + DoubleToString(r[i].open, digits) + "," + DoubleToString(r[i].high, digits) + "," +
                 DoubleToString(r[i].low, digits) + "," + DoubleToString(r[i].close, digits) + "," + DoubleToString(v, 0) + "\n");
      }
-   return(Emit("push\t" + sym + "\t" + tfname + "\t" + (done ? "1" : "0"), body));
+   return(Emit("push\t" + sym + "\t" + tfname + "\t" + (done ? "1" : "0") + "\t" + IntegerToString(g_off), body));
   }
 
 bool SendAll(const string sym, const string tfname, MqlRates &r[], const int n)
