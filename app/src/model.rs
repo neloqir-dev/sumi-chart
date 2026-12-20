@@ -2,9 +2,10 @@
 
 use crate::data::Tf;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use sumi_core::Bar;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub enum Tool {
     Cursor,
     Trend,
@@ -72,6 +73,123 @@ pub struct Drawing {
     /// 見分けるための番号(ほかの端末と同期しても、動かした線が同じ線だと分かるように)。0 は以前の版のもの
     #[serde(default)]
     pub id: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub look: Look,
+    /// この時間足では出さない
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub hide_tf: Vec<Tf>,
+}
+
+/// 変えていない項目は保存しない(同期で送る量を増やさず、前の版の中身とも同じに見えるように)
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// 線の種類
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Dash {
+    #[default]
+    Solid,
+    Dash,
+    Dot,
+}
+
+impl Dash {
+    pub const ALL: [Dash; 3] = [Dash::Solid, Dash::Dash, Dash::Dot];
+    pub fn name(self) -> &'static str {
+        match self {
+            Dash::Solid => crate::t("実線", "Solid"),
+            Dash::Dash => crate::t("破線", "Dashed"),
+            Dash::Dot => crate::t("点線", "Dotted"),
+        }
+    }
+}
+
+/// フィボナッチの段
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Level {
+    pub v: f64,
+    pub on: bool,
+    /// None は線と同じ色
+    #[serde(default)]
+    pub color: Option<[u8; 4]>,
+}
+
+impl Level {
+    pub fn defaults() -> Vec<Level> {
+        let on = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0].map(|v| Level { v, on: true, color: None });
+        on.into_iter().chain([1.272, 1.618, 2.618].map(|v| Level { v, on: false, color: None })).collect()
+    }
+}
+
+/// 描画の、色と太さのほかの見た目。何も変えていなければ、その種類の既定の見た目
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub dash: Dash,
+    /// 塗りの色。None はその種類の既定(長方形などは線の色を薄く)、透明なら塗らない
+    pub fill: Option<[u8; 4]>,
+    /// 上げ・利確の色、下げ・損切りの色(ポジションとものさし)
+    pub win: Option<[u8; 4]>,
+    pub lose: Option<[u8; 4]>,
+    /// 文字の大きさ(0 は既定)
+    pub size: f32,
+    /// 値段や比率の文字を出さない
+    pub no_label: bool,
+    /// フィボナッチを、引いた範囲より右に延ばさない
+    pub short: bool,
+    /// フィボナッチの段(空なら既定の7段)
+    pub levels: Vec<Level>,
+}
+
+impl Look {
+    /// 出すフィボナッチの段
+    pub fn shown_levels(&self) -> Vec<(f64, Option<[u8; 4]>)> {
+        let d;
+        let l = if self.levels.is_empty() {
+            d = Level::defaults();
+            &d
+        } else {
+            &self.levels
+        };
+        l.iter().filter(|l| l.on).map(|l| (l.v, l.color)).collect()
+    }
+}
+
+/// 道具ごとに決めた、次から描くときの見た目
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    /// None は、左のバーで選んでいる色
+    pub color: Option<[u8; 4]>,
+    pub width: f32,
+    pub look: Look,
+    pub hide_tf: Vec<Tf>,
+}
+
+pub type Presets = BTreeMap<Tool, Preset>;
+
+pub const DRAW_W: f32 = 1.5;
+
+impl Drawing {
+    /// 新しい描画。いま見ている足では、必ず出るようにする
+    pub fn new(presets: &Presets, color: [u8; 4], tf: Tf, kind: Tool, pts: Vec<(i64, f64)>, text: String) -> Self {
+        let p = presets.get(&kind).cloned().unwrap_or_default();
+        Drawing {
+            kind,
+            pts,
+            color: p.color.unwrap_or(color),
+            width: if p.width > 0.0 { p.width } else { DRAW_W },
+            text,
+            id: crate::rand_id(),
+            look: p.look,
+            hide_tf: p.hide_tf.into_iter().filter(|t| *t != tf).collect(),
+        }
+    }
+
+    pub fn text_size(&self) -> f32 {
+        if self.look.size > 0.0 { self.look.size } else { 14.0 }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -139,14 +257,63 @@ pub struct IndCfg {
     /// 上位の足で計算する(None は画面と同じ足)
     #[serde(default)]
     pub tf: Option<Tf>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub look: IndLook,
+    /// この時間足では出さない
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub hide_tf: Vec<Tf>,
     /// すべての画面で共通の指標か(描画中だけ使う印。保存先のリストで決まる)
     #[serde(skip)]
     pub global: bool,
 }
 
+/// 指標の線1本ごとの見た目
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotLook {
+    /// 0 は既定
+    pub width: f32,
+    pub dash: Dash,
+    pub hide: bool,
+}
+
+/// 指標の水平線(RSI の 70・30 など)の上書き
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LevelLook {
+    pub v: Option<f64>,
+    pub color: Option<[u8; 4]>,
+    pub hide: bool,
+}
+
+/// 指標の、線の色のほかの見た目。番号は、指標が出す順
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndLook {
+    /// 上げ・下げで色を分けるもの(出来高など)の色。None はローソク足と同じ
+    pub up: Option<[u8; 4]>,
+    pub down: Option<[u8; 4]>,
+    pub plots: Vec<PlotLook>,
+    pub levels: Vec<LevelLook>,
+    pub fills: Vec<Option<[u8; 4]>>,
+}
+
+/// k 番目の書き込み先。足りなければ延ばす
+pub fn slot<T: Default + Clone>(v: &mut Vec<T>, k: usize) -> &mut T {
+    if v.len() <= k {
+        v.resize(k + 1, T::default());
+    }
+    &mut v[k]
+}
+
 impl IndCfg {
+    /// この時間足で出すか
+    pub fn shown(&self, tf: Tf) -> bool {
+        self.visible && !self.hide_tf.contains(&tf)
+    }
+
     pub fn new(uid: u64, kind: IndKind, params: Vec<f64>) -> Self {
-        IndCfg { uid, kind, params, visible: true, colors: Vec::new(), width: 0.0, tf: None, global: false }
+        IndCfg { uid, kind, params, visible: true, colors: Vec::new(), width: 0.0, tf: None, look: IndLook::default(), hide_tf: Vec::new(), global: false }
     }
 }
 
@@ -282,6 +449,37 @@ pub fn fmt_compact(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_are_optional_and_presets_apply() {
+        // 前の版の描画・指標がそのまま読め、変えていない項目は書き出さない
+        let old = r#"{"kind":"HLine","pts":[[1,5.0]],"color":[1,2,3,4],"width":1.0,"text":"","id":7}"#;
+        let d: Drawing = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&d).unwrap(), old);
+        assert_eq!(d.look.shown_levels().len(), 7);
+        let i = IndCfg::new(1, IndKind::Builtin("rsi".into()), vec![14.0]);
+        assert!(!serde_json::to_string(&i).unwrap().contains("look"));
+
+        let mut ps = Presets::new();
+        let base = Drawing::new(&ps, [9; 4], Tf::H1, Tool::Trend, vec![], String::new());
+        assert_eq!((base.color, base.width, base.hide_tf.len()), ([9; 4], DRAW_W, 0));
+        ps.insert(Tool::Trend, Preset { color: Some([1; 4]), width: 3.0, look: Look { dash: Dash::Dot, ..Default::default() }, hide_tf: vec![Tf::M1, Tf::H1] });
+        let d = Drawing::new(&ps, [9; 4], Tf::H1, Tool::Trend, vec![], String::new());
+        // いま見ている足では隠れない
+        assert_eq!((d.color, d.width, d.look.dash, d.hide_tf), ([1; 4], 3.0, Dash::Dot, vec![Tf::M1]));
+        // 道具ごとの設定は、JSON を通しても戻る
+        let back: Presets = serde_json::from_value(serde_json::to_value(&ps).unwrap()).unwrap();
+        assert_eq!(back, ps);
+    }
+
+    #[test]
+    fn indicators_hide_per_timeframe() {
+        let mut i = IndCfg::new(1, IndKind::Builtin("rsi".into()), vec![14.0]);
+        i.hide_tf = vec![Tf::M1];
+        assert!(!i.shown(Tf::M1) && i.shown(Tf::H1));
+        i.visible = false;
+        assert!(!i.shown(Tf::H1));
+    }
 
     #[test]
     fn index_time_roundtrip_and_format() {

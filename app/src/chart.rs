@@ -32,6 +32,18 @@ pub struct Cached {
     pub err: Option<String>,
     pub inputs: Vec<InputDef>,
     pub backtest: Option<sumi_core::script::Backtest>,
+    /// 線ごとの見た目(太さは out の方に入れてある)
+    looks: Vec<PlotLook>,
+    /// 上げ・下げなどで、足ごとに色が変わる線か
+    pub toned: Vec<bool>,
+    /// 指標がもともと出す水平線(設定の窓に並べる)
+    pub levels: Vec<(f64, [u8; 4])>,
+}
+
+impl Cached {
+    pub fn hidden(&self, k: usize) -> bool {
+        self.looks.get(k).is_some_and(|l| l.hide)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,6 +98,10 @@ pub struct Cx<'a> {
     pub active: bool,
     pub multi: bool,
     pub draw_color: [u8; 4],
+    /// 道具ごとに決めた見た目
+    pub presets: &'a Presets,
+    /// この足では隠す設定の描画も、薄く出す
+    pub reveal: bool,
     /// すべての画面で共通の指標
     pub global: &'a mut Vec<IndCfg>,
     /// リプレイ中は、この時刻より後に起きたことを隠す(最後に見えている足が閉じた時刻)
@@ -114,6 +130,8 @@ pub struct PaneOut {
     pub replay_from: Option<i64>,
     /// このチャートを別ウィンドウに出す
     pub pop_out: bool,
+    /// 選んだ描画の設定の窓を開く
+    pub draw_settings: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -412,7 +430,77 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (p - (a + ab * tt)).length()
 }
 
-const FIB: [f64; 7] = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
+/// 線分のうち、枠の中に入っている所(0〜1)
+fn clip_seg(a: Pos2, b: Pos2, r: Rect) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, d, lo, hi) in [(a.x, b.x - a.x, r.left(), r.right()), (a.y, b.y - a.y, r.top(), r.bottom())] {
+        let (p, d, lo, hi) = (p as f64, d as f64, lo as f64, hi as f64);
+        if d.abs() < 1e-9 {
+            if p < lo || p > hi {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((lo - p) / d, (hi - p) / d);
+        t0 = t0.max(u.min(v));
+        t1 = t1.min(u.max(v));
+    }
+    (t0 < t1).then_some((t0, t1))
+}
+
+/// つながった線分を、線の種類どおりに描く。
+/// 破線・点線は、画面に入る所だけを刻む(延長線は何千ピクセルも先まであるため)
+fn stroke_segs(sh: &mut Vec<Shape>, segs: &[[Pos2; 2]], st: Stroke, dash: Dash, area: Rect) {
+    let w = st.width as f64;
+    let (on, gap) = match dash {
+        Dash::Solid => {
+            sh.extend(segs.iter().map(|s| Shape::line_segment(*s, st)));
+            return;
+        }
+        Dash::Dash => ((w * 3.5).max(6.0), (w * 2.0).max(4.0)),
+        Dash::Dot => (w.max(1.0), (w * 1.8).max(2.5)),
+    };
+    let area = area.expand(st.width + 1.0);
+    let (mut run, mut prev) = (0.0f64, None);
+    for [a, b] in segs {
+        if prev != Some(*a) {
+            run = 0.0;
+        }
+        prev = Some(*b);
+        let len = (*b - *a).length() as f64;
+        if !len.is_finite() || len <= 0.0 {
+            continue;
+        }
+        if let Some((t0, t1)) = clip_seg(*a, *b, area) {
+            let (from, to) = (run + t0 * len, run + t1 * len);
+            let at = |s: f64| *a + (*b - *a) * ((s - run) / len) as f32;
+            let mut k = (from / (on + gap)).floor() * (on + gap);
+            while k < to {
+                let (s, e) = (k.max(from), (k + on).min(to));
+                if e > s {
+                    sh.push(Shape::line_segment([at(s), at(e)], st));
+                }
+                k += on + gap;
+            }
+        }
+        run += len;
+    }
+}
+
+/// 文字の描画が占める、おおよその枠
+fn text_box(d: &Drawing, at: Pos2) -> Rect {
+    let s = d.text_size();
+    let w: f32 = d.text.chars().map(|c| if c.is_ascii() { 0.58 } else { 1.0 }).sum::<f32>().max(1.5) * s;
+    Rect::from_min_size(at - vec2(3.0, s * 1.25), vec2(w + 6.0, s * 1.35))
+}
+
+/// ポジションの、利確と損切りの既定の色
+pub const POS_WIN: [u8; 4] = [79, 168, 139, 255];
+pub const POS_LOSE: [u8; 4] = [214, 84, 62, 255];
+
+fn fib_price(d: &Drawing, l: f64) -> f64 {
+    d.pts[1].1 + (d.pts[0].1 - d.pts[1].1) * l
+}
 
 /// 描画を、線分の集まりにする(当たり判定と線描きの両方で使う)
 fn geom(d: &Drawing, sp: &[Pos2], main: Rect, ym: &YMap) -> Vec<[Pos2; 2]> {
@@ -429,7 +517,7 @@ fn geom(d: &Drawing, sp: &[Pos2], main: Rect, ym: &YMap) -> Vec<[Pos2; 2]> {
     match d.kind {
         Tool::HLine => v.push([pos2(main.left(), sp[0].y), pos2(main.right(), sp[0].y)]),
         Tool::VLine => v.push([pos2(sp[0].x, main.top()), pos2(sp[0].x, main.bottom())]),
-        Tool::Text => boxed(&mut v, Rect::from_min_size(sp[0] - vec2(2.0, 16.0), vec2(d.text.chars().count().max(2) as f32 * 9.0, 18.0))),
+        Tool::Text => boxed(&mut v, text_box(d, sp[0])),
         Tool::Brush => v.extend(sp.windows(2).map(|w| [w[0], w[1]])),
         _ if sp.len() < 2 => {}
         Tool::Trend => v.push([sp[0], sp[1]]),
@@ -479,10 +567,10 @@ fn geom(d: &Drawing, sp: &[Pos2], main: Rect, ym: &YMap) -> Vec<[Pos2; 2]> {
         }
         Tool::Fib => {
             let x0 = sp[0].x.min(sp[1].x);
-            for l in FIB {
-                let price = d.pts[1].1 + (d.pts[0].1 - d.pts[1].1) * l;
-                let y = ym.y(price);
-                v.push([pos2(x0, y), pos2(main.right(), y)]);
+            let x1 = if d.look.short { sp[0].x.max(sp[1].x) } else { main.right() };
+            for (l, _) in d.look.shown_levels() {
+                let y = ym.y(fib_price(d, l));
+                v.push([pos2(x0, y), pos2(x1, y)]);
             }
         }
         _ => {}
@@ -527,7 +615,7 @@ impl Pane {
 
     fn compute(ind: &IndCfg, raw: &[Bar], higher: Option<(Vec<Bar>, Vec<usize>)>, cx: &mut Cx, key: u64) -> Cached {
         let bars = higher.as_ref().map(|h| &h.0[..]).unwrap_or(raw);
-        let mut c = Cached { key, name: String::new(), overlay: false, out: IndicatorOutput::default(), err: None, inputs: Vec::new(), backtest: None };
+        let mut c = Cached { key, name: String::new(), overlay: false, out: IndicatorOutput::default(), err: None, inputs: Vec::new(), backtest: None, looks: ind.look.plots.clone(), toned: Vec::new(), levels: Vec::new() };
         match &ind.kind {
             IndKind::Builtin(id) => {
                 let Some(def) = indicators::find(id) else {
@@ -537,7 +625,7 @@ impl Pane {
                 let ps: Vec<String> = def.params.iter().zip(&ind.params).filter(|(d, v)| d.name != indicators::SRC.name && !(id == "vwap" && **v == 0.0)).map(|(_, v)| format!("{}", (v * 1000.0).round() / 1000.0)).collect();
                 c.name = if ps.is_empty() { def.name.to_string() } else { format!("{} {}", def.name, ps.join(",")) };
                 c.overlay = def.overlay;
-                c.out = indicators::compute(id, &ind.params, bars, cx.th.up.to_array(), cx.th.down.to_array());
+                c.out = indicators::compute(id, &ind.params, bars, ind.look.up.unwrap_or(cx.th.up.to_array()), ind.look.down.unwrap_or(cx.th.down.to_array()));
             }
             IndKind::Script(name) => {
                 c.name = name.clone();
@@ -572,6 +660,7 @@ impl Pane {
                 c.name = format!("{} · {}", c.name, tf.label());
             }
         }
+        c.toned = c.out.plots.iter().map(|p| p.colors.is_some()).collect();
         for (k, pl) in c.out.plots.iter_mut().enumerate() {
             if let Some(Some(col)) = ind.colors.get(k) {
                 pl.color = *col;
@@ -580,6 +669,25 @@ impl Pane {
             if ind.width > 0.0 && pl.kind == PlotKind::Line {
                 pl.width = ind.width;
             }
+            if let Some(l) = ind.look.plots.get(k).filter(|l| l.width > 0.0) {
+                pl.width = l.width;
+            }
+        }
+        // 水平線は、もともとの色なら控えめに出す
+        for (_, col) in &mut c.out.hlines {
+            col[3] = (col[3] as f32 * 0.6) as u8;
+        }
+        c.levels = c.out.hlines.clone();
+        let mut k = 0;
+        c.out.hlines.retain_mut(|(v, col)| {
+            let l = ind.look.levels.get(k).copied().unwrap_or_default();
+            k += 1;
+            *v = l.v.unwrap_or(*v);
+            *col = l.color.unwrap_or(*col);
+            !l.hide
+        });
+        for (f, over) in c.out.fills.iter_mut().zip(&ind.look.fills) {
+            f.2 = over.unwrap_or(f.2);
         }
         c
     }
@@ -627,7 +735,7 @@ impl Pane {
                 IndKind::Script(n) => cx.scripts.iter().find(|s| s.name == *n).map(|s| hash_of(&s.src)).unwrap_or(0),
                 _ => 0,
             };
-            let key = hash_of((data_key, ind.params.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), src_hash, &ind.colors, ind.width.to_bits()));
+            let key = hash_of((data_key, ind.params.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), src_hash, &ind.colors, ind.width.to_bits(), format!("{:?}", ind.look)));
             let htf = ind.tf.filter(|t| t.ms() > tf_ms);
             // 古い側が荒い足(日足)でつないであるときは、分けて計算する。混ぜると、境目のあとの平均などがずれ、
             // 売買の検証も日足の上で売買してしまう。日足より長い足にまとめるときは、混ざっていても正しい
@@ -665,7 +773,7 @@ impl Pane {
         let n = bars.len();
 
         // ── 枠の割り付け ──
-        let subs: Vec<u64> = inds.iter().filter(|i| i.visible && self.cache.get(&i.uid).is_some_and(|c| !c.overlay && c.err.is_none())).map(|i| i.uid).collect();
+        let subs: Vec<u64> = inds.iter().filter(|i| i.shown(self.cfg.tf) && self.cache.get(&i.uid).is_some_and(|c| !c.overlay && c.err.is_none())).map(|i| i.uid).collect();
         let avail_h = rect.height() - TIME_H;
         let sub_h = if subs.is_empty() { 0.0 } else { (avail_h * 0.24).min(avail_h * 0.62 / subs.len() as f32).max(34.0) };
         let main = Rect::from_min_max(rect.left_top(), pos2(rect.right() - AXIS_W, rect.top() + avail_h - sub_h * subs.len() as f32));
@@ -741,10 +849,12 @@ impl Pane {
                 _ => {}
             }
         }
+        let mut on_empty = false;
         if resp.double_clicked() {
             match press {
                 Some(q) if q.x > main.right() => self.y_manual = None,
-                _ if *cx.tool == Tool::Cursor => self.reset_view(),
+                // 線の上なら、その線の設定を開く(下の「選択と移動」で)
+                _ if *cx.tool == Tool::Cursor => on_empty = true,
                 _ => {}
             }
         }
@@ -825,6 +935,10 @@ impl Pane {
         let touch = ui.input(|i| i.any_touches());
         let (grab_r, hit_r) = if touch { (18.0, 13.0) } else { (9.0, 6.0) };
         let in_main = |q: Pos2| main.contains(q);
+        // この足では隠す描画。選んでいるあいだと「隠れている描画も出す」のときは、薄く出して触れるようにする
+        let tf = self.cfg.tf;
+        let reveal = cx.reveal;
+        let gone = move |d: &Drawing, picked: bool| d.hide_tf.contains(&tf) && !reveal && !picked;
         let tool = *cx.tool;
         let mut commit: Option<Drawing> = None;
 
@@ -843,7 +957,7 @@ impl Pane {
                     }
                 }
                 if resp.drag_stopped() && cx.pending.len() > 1 {
-                    commit = Some(Drawing { kind: tool, pts: std::mem::take(cx.pending), color: cx.draw_color, width: 1.5, text: String::new(), id: crate::rand_id() });
+                    commit = Some(Drawing::new(cx.presets, cx.draw_color, self.cfg.tf, tool, std::mem::take(cx.pending), String::new()));
                 }
             } else {
                 let need = tool.points();
@@ -861,7 +975,7 @@ impl Pane {
                     cx.pending.push(to_point(q, cx.magnet));
                     if cx.pending.len() >= need {
                         let text = if tool == Tool::Text { t("テキスト", "Text").to_string() } else { String::new() };
-                        commit = Some(Drawing { kind: tool, pts: std::mem::take(cx.pending), color: cx.draw_color, width: 1.5, text, id: crate::rand_id() });
+                        commit = Some(Drawing::new(cx.presets, cx.draw_color, self.cfg.tf, tool, std::mem::take(cx.pending), text));
                     }
                 }
             }
@@ -884,8 +998,9 @@ impl Pane {
             // 描画の無い銘柄に空の入れ物を作らない(作ると「変わった」と見なされ、やり直しが消える)
             let mut none = Vec::new();
             let list = cx.drawings.get_mut(&sym).unwrap_or(&mut none);
+            let picked = cx.selected.as_ref().filter(|s| s.0 == sym).map(|s| s.1);
             let hit_body = |q: Pos2, list: &Vec<Drawing>| -> Option<usize> {
-                (0..list.len()).rev().find(|&k| {
+                (0..list.len()).rev().filter(|&k| !gone(&list[k], picked == Some(k))).find(|&k| {
                     let sp = screen_of(&list[k]);
                     geom(&list[k], &sp, main, &ym).iter().any(|s| seg_dist(q, s[0], s[1]) < hit_r)
                 })
@@ -893,6 +1008,16 @@ impl Pane {
             if resp.clicked() {
                 if let Some(q) = press.filter(|q| in_main(*q)) {
                     *cx.selected = hit_body(q, list).map(|k| (sym.clone(), k));
+                    if on_empty && cx.selected.is_some() {
+                        on_empty = false;
+                        out.draw_settings = true;
+                    }
+                }
+            }
+            // 右クリック(長押し)でも選ぶ。メニューから設定や削除ができるように
+            if resp.secondary_clicked() || resp.long_touched() {
+                if let Some(k) = ptr.filter(|q| in_main(*q)).and_then(|q| hit_body(q, list)) {
+                    *cx.selected = Some((sym.clone(), k));
                 }
             }
             if resp.drag_started() && self.drag == Drag::Pan {
@@ -930,6 +1055,9 @@ impl Pane {
                     }
                 }
             }
+        }
+        if on_empty {
+            self.reset_view();
         }
         if resp.drag_stopped() {
             self.drag = Drag::None;
@@ -1010,7 +1138,7 @@ impl Pane {
         mp.extend(sh.drain(..));
 
         // 指標の背景色・塗り(価格の下に敷く)
-        let cached: Vec<(u64, bool)> = inds.iter().map(|i| (i.uid, i.visible)).collect();
+        let cached: Vec<(u64, bool)> = inds.iter().map(|i| (i.uid, i.shown(self.cfg.tf))).collect();
         for (uid, vis) in &cached {
             if let Some(c) = self.cache.get(uid).filter(|c| *vis && c.overlay && c.err.is_none()) {
                 paint_under(&mut sh, &c.out, &xm, &ym, i_lo, i_hi, main);
@@ -1078,7 +1206,7 @@ impl Pane {
         // 重ねる指標
         for (uid, vis) in &cached {
             if let Some(c) = self.cache.get(uid).filter(|c| *vis && c.overlay && c.err.is_none()) {
-                paint_plots(&mut sh, &c.out, &xm, &ym, i_lo, i_hi, n, self.bw, None, th.bg);
+                paint_plots(&mut sh, c, &xm, &ym, i_lo, i_hi, n, self.bw, None, th.bg);
             }
         }
         mp.extend(sh.drain(..));
@@ -1165,8 +1293,12 @@ impl Pane {
         // 描画
         let sel_here = cx.selected.as_ref().filter(|s| s.0 == sym).map(|s| s.1);
         if let Some(list) = cx.drawings.get(&sym).filter(|_| !cx.hide_draw) {
-            for (k, d) in list.iter().enumerate() {
+            for (k, d) in list.iter().enumerate().filter(|(k, d)| !gone(d, sel_here == Some(*k))) {
                 let sp = screen_of(d);
+                let mut mp = mp.clone();
+                if d.hide_tf.contains(&tf) {
+                    mp.multiply_opacity(0.35);
+                }
                 paint_drawing(&mp, d, &sp, main, &ym, &th, sel_here == Some(k), bars, tf_ms);
             }
         }
@@ -1175,7 +1307,7 @@ impl Pane {
             if let (Some(q), true) = (ptr.filter(|q| in_main(*q)), tool != Tool::Brush) {
                 pts.push(to_point(q, cx.magnet));
             }
-            let d = Drawing { kind: tool, pts, color: cx.draw_color, width: 1.5, text: String::new(), id: 0 };
+            let d = Drawing::new(cx.presets, cx.draw_color, self.cfg.tf, tool, pts, String::new());
             let sp = screen_of(&d);
             paint_drawing(&mp, &d, &sp, main, &ym, &th, true, bars, tf_ms);
         }
@@ -1265,7 +1397,7 @@ impl Pane {
         let mut row_y = main.top() + 31.0;
         for ind in inds.iter() {
             let Some(c) = self.cache.get(&ind.uid) else { continue };
-            if c.overlay || c.err.is_some() || !ind.visible {
+            if c.overlay || c.err.is_some() || !ind.shown(self.cfg.tf) {
                 legend_rows.push((ind.uid, pos2(main.left() + 8.0, row_y)));
                 row_y += 17.0;
             }
@@ -1275,7 +1407,7 @@ impl Pane {
             p.line_segment([pos2(rect.left(), r.top() + 0.5), pos2(rect.right(), r.top() + 0.5)], Stroke::new(1.0, th.line));
             let Some(c) = self.cache.get(uid) else { continue };
             let (mut lo, mut hi) = (f64::MAX, f64::MIN);
-            for pl in &c.out.plots {
+            for (_, pl) in c.out.plots.iter().enumerate().filter(|(k, _)| !c.hidden(*k)) {
                 for i in i_lo..=i_hi {
                     let j = i as i64 - pl.offset as i64;
                     if j >= 0 && (j as usize) < pl.values.len() {
@@ -1306,9 +1438,9 @@ impl Pane {
             }
             paint_under(&mut sh, &c.out, &xm, &sm, i_lo, i_hi, r);
             for (v, col) in &c.out.hlines {
-                dashed(&mut sh, pos2(r.left(), sm.y(*v)), pos2(r.right(), sm.y(*v)), Stroke::new(1.0, c32(*col).gamma_multiply(0.6)));
+                dashed(&mut sh, pos2(r.left(), sm.y(*v)), pos2(r.right(), sm.y(*v)), Stroke::new(1.0, c32(*col)));
             }
-            paint_plots(&mut sh, &c.out, &xm, &sm, i_lo, i_hi, n, self.bw, Some(sm.y(0.0)), th.bg);
+            paint_plots(&mut sh, c, &xm, &sm, i_lo, i_hi, n, self.bw, Some(sm.y(0.0)), th.bg);
             sp.extend(sh.drain(..));
             let st = nice_step((sm.hi - sm.lo) / (r.height() as f64 / 30.0).max(1.0));
             let mut v = (sm.lo / st).ceil() * st;
@@ -1437,7 +1569,7 @@ impl Pane {
         for (uid, pos) in legend_rows {
             let Some(ind) = inds.iter().position(|i| i.uid == uid) else { continue };
             let Some(c) = self.cache.get(&uid) else { continue };
-            let visible = inds[ind].visible;
+            let visible = inds[ind].shown(self.cfg.tf);
             let name_col = if c.err.is_some() { th.up } else if visible { th.text } else { th.dim };
             let veil = p.add(Shape::Noop);
             let nr = p.text(pos, Align2::LEFT_CENTER, &c.name, small(), name_col);
@@ -1448,7 +1580,7 @@ impl Pane {
             if let Some(e) = &c.err {
                 x = p.text(pos2(x, pos.y), Align2::LEFT_CENTER, e, small(), th.up).right() + 8.0;
             } else if visible {
-                for pl in c.out.plots.iter().take(6) {
+                for (_, pl) in c.out.plots.iter().enumerate().filter(|(k, _)| !c.hidden(*k)).take(6) {
                     let j = read_idx as i64 - pl.offset as i64;
                     let v = if j >= 0 { pl.values.get(j as usize).copied().unwrap_or(f64::NAN) } else { f64::NAN };
                     let pc = pl.colors.as_ref().and_then(|cs| cs.get(j.max(0) as usize)).copied().unwrap_or(pl.color);
@@ -1482,7 +1614,12 @@ impl Pane {
                     draw_icon(&p, br, k as u8, if r.hovered() { th.text } else { th.dim });
                     if r.clicked() {
                         match k {
-                            0 => inds[ind].visible = !visible,
+                            0 => {
+                                inds[ind].visible = !visible;
+                                if !visible {
+                                    inds[ind].hide_tf.retain(|t| *t != self.cfg.tf);
+                                }
+                            }
                             1 => out.settings = Some(uid),
                             _ => {
                                 inds.remove(ind);
@@ -1506,7 +1643,7 @@ impl Pane {
                 ui.close();
             }
             if ui.button(format!("{}  {}", t("ここに水平線", "Horizontal line at"), fmt_price(ctx_price))).clicked() {
-                cx.drawings.entry(sym.clone()).or_default().push(Drawing { kind: Tool::HLine, pts: vec![(last.t, ctx_price)], color: cx.draw_color, width: 1.5, text: String::new(), id: crate::rand_id() });
+                cx.drawings.entry(sym.clone()).or_default().push(Drawing::new(cx.presets, cx.draw_color, self.cfg.tf, Tool::HLine, vec![(last.t, ctx_price)], String::new()));
                 ui.close();
             }
             if cx.can_replay && ui.button(t("ここからリプレイを始める", "Start replay from here")).clicked() {
@@ -1530,6 +1667,10 @@ impl Pane {
                 ui.close();
             }
             ui.separator();
+            if sel_here.is_some() && ui.button(t("選択中の描画の設定(色・時間足)", "Drawing settings (colors, timeframes)")).clicked() {
+                out.draw_settings = true;
+                ui.close();
+            }
             if sel_here.is_some() && ui.button(t("選択中の描画を消す", "Delete selected drawing")).clicked() {
                 if let (Some(k), Some(list)) = (sel_here, cx.drawings.get_mut(&sym)) {
                     if k < list.len() {
@@ -1600,14 +1741,15 @@ fn paint_under(sh: &mut Vec<Shape>, out: &IndicatorOutput, xm: &XMap, ym: &YMap,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_plots(sh: &mut Vec<Shape>, out: &IndicatorOutput, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>, back: Color32) {
-    for pl in &out.plots {
-        paint_plot(sh, pl, xm, ym, i_lo, i_hi, n, bw, zero_y, back);
+fn paint_plots(sh: &mut Vec<Shape>, c: &Cached, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>, back: Color32) {
+    for (k, pl) in c.out.plots.iter().enumerate().filter(|(k, _)| !c.hidden(*k)) {
+        let dash = c.looks.get(k).map(|l| l.dash).unwrap_or_default();
+        paint_plot(sh, pl, dash, xm, ym, i_lo, i_hi, n, bw, zero_y, back);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>, back: Color32) {
+fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, dash: Dash, xm: &XMap, ym: &YMap, i_lo: usize, i_hi: usize, n: usize, bw: f32, zero_y: Option<f32>, back: Color32) {
     let off = pl.offset as i64;
     let lo = (i_lo as i64 - off - 1).max(0);
     let hi = (i_hi as i64 - off + 1).min(pl.values.len() as i64 - 1).min(n as i64 + 400);
@@ -1617,9 +1759,21 @@ fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, xm: &XMap, ym: &YMap, i_lo: usize,
     let col_at = |j: i64| ink(pl.colors.as_ref().and_then(|c| c.get(j as usize)).copied().unwrap_or(pl.color), back, LINE_MIN);
     let line = ink(pl.color, back, LINE_MIN);
     let stride = ((0.6 / bw).ceil() as i64).max(1);
+    let area = Rect::from_min_max(pos2(xm.right - 20_000.0, ym.top - 8.0), pos2(xm.right, ym.bot + 8.0));
+    let path = |sh: &mut Vec<Shape>, pts: Vec<Pos2>, c: Color32| {
+        if dash == Dash::Solid {
+            sh.push(Shape::line(pts, Stroke::new(pl.width, c)));
+        } else {
+            let segs: Vec<[Pos2; 2]> = pts.windows(2).map(|w| [w[0], w[1]]).collect();
+            stroke_segs(sh, &segs, Stroke::new(pl.width, c), dash, area);
+        }
+    };
     match pl.kind {
         PlotKind::Line => {
             if pl.colors.is_some() {
+                // 同じ色が続く所は、1本の線としてつなぐ
+                let mut segs: Vec<[Pos2; 2]> = Vec::new();
+                let mut seg_col = Color32::TRANSPARENT;
                 let mut prev: Option<Pos2> = None;
                 let mut j = lo;
                 while j <= hi {
@@ -1627,13 +1781,19 @@ fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, xm: &XMap, ym: &YMap, i_lo: usize,
                     let cur = v.is_finite().then(|| pos2(xm.x((j + off) as f64), ym.y(v)));
                     if let (Some(a), Some(b)) = (prev, cur) {
                         let c = col_at(j);
+                        if c != seg_col {
+                            stroke_segs(sh, &segs, Stroke::new(pl.width, seg_col), dash, area);
+                            segs.clear();
+                            seg_col = c;
+                        }
                         if c.a() > 0 {
-                            sh.push(Shape::line_segment([a, b], Stroke::new(pl.width, c)));
+                            segs.push([a, b]);
                         }
                     }
                     prev = cur;
                     j += stride;
                 }
+                stroke_segs(sh, &segs, Stroke::new(pl.width, seg_col), dash, area);
             } else {
                 let mut pts: Vec<Pos2> = Vec::new();
                 let mut j = lo;
@@ -1642,14 +1802,14 @@ fn paint_plot(sh: &mut Vec<Shape>, pl: &Plot, xm: &XMap, ym: &YMap, i_lo: usize,
                     if v.is_finite() {
                         pts.push(pos2(xm.x((j + off) as f64), ym.y(v)));
                     } else if pts.len() > 1 {
-                        sh.push(Shape::line(std::mem::take(&mut pts), Stroke::new(pl.width, line)));
+                        path(sh, std::mem::take(&mut pts), line);
                     } else {
                         pts.clear();
                     }
                     j += stride;
                 }
                 if pts.len() > 1 {
-                    sh.push(Shape::line(pts, Stroke::new(pl.width, line)));
+                    path(sh, pts, line);
                 }
             }
         }
@@ -1688,12 +1848,25 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
     if sp.is_empty() {
         return;
     }
-    let col = ink(d.color, th.bg, LINE_MIN);
+    // 背景を付けた文字は、その背景の上で読める色にする
+    let back = d.look.fill.filter(|c| d.kind == Tool::Text && c[3] > 127).map(|c| c32([c[0], c[1], c[2], 255])).unwrap_or(th.bg);
+    let col = ink(d.color, back, LINE_MIN);
     let stroke = Stroke::new(if selected { d.width + 0.8 } else { d.width }, col);
-    let soft = col.gamma_multiply(0.14);
+    let soft = d.look.fill.map(c32).unwrap_or(col.gamma_multiply(0.14));
     match d.kind {
         Tool::Rect if sp.len() > 1 => {
             p.rect_filled(Rect::from_two_pos(sp[0], sp[1]), 0.0, soft);
+        }
+        Tool::Ellipse if sp.len() > 1 && d.look.fill.is_some() => {
+            p.add(Shape::convex_polygon(geom(d, sp, main, ym).iter().map(|s| s[0]).collect(), soft, Stroke::NONE));
+        }
+        Tool::Fib if sp.len() > 1 && d.look.fill.is_some_and(|c| c[3] > 0) => {
+            // 段と段のあいだを、上の段の色で塗る(濃さは塗りの色に合わせる)
+            let g = geom(d, sp, main, ym);
+            for (k, (_, c)) in d.look.shown_levels().iter().enumerate().skip(1) {
+                let band = c.map(|c| c32([c[0], c[1], c[2], soft.a()])).unwrap_or(soft);
+                p.rect_filled(Rect::from_two_pos(g[k - 1][0], g[k][1]), 0.0, band);
+            }
         }
         Tool::Xabcd if sp.len() > 2 => {
             // 2つの三角(XAB と BCD)を薄く塗り、点の名前と比率を書く
@@ -1709,7 +1882,7 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
         Tool::Measure if sp.len() > 1 => {
             let (a, b) = (d.pts[0], d.pts[1]);
             let up = b.1 >= a.1;
-            let c = if up { th.up } else { th.down };
+            let c = if up { d.look.win.map(c32).unwrap_or(th.up) } else { d.look.lose.map(c32).unwrap_or(th.down) };
             let r = Rect::from_two_pos(sp[0], sp[1]);
             p.rect_filled(r, 0.0, c.gamma_multiply(0.16));
             let nb = (time_to_idx(bars, b.0, tf_ms) - time_to_idx(bars, a.0, tf_ms)).round() as i64;
@@ -1728,7 +1901,7 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
             let st = d.pts.get(2).map(|q| q.1).unwrap_or(e - (tg - e) / 2.0);
             let (x0, x1) = (sp[0].x.min(sp[1].x), sp[0].x.max(sp[1].x));
             let (ye, yt, ys) = (ym.y(e), ym.y(tg), ym.y(st));
-            let (win, lose) = (Color32::from_rgb(79, 168, 139), Color32::from_rgb(214, 84, 62));
+            let (win, lose) = (c32(d.look.win.unwrap_or(POS_WIN)), c32(d.look.lose.unwrap_or(POS_LOSE)));
             p.rect_filled(Rect::from_two_pos(pos2(x0, ye), pos2(x1, yt)), 0.0, win.gamma_multiply(0.24));
             p.rect_filled(Rect::from_two_pos(pos2(x0, ye), pos2(x1, ys)), 0.0, lose.gamma_multiply(0.24));
             p.line_segment([pos2(x0, ye), pos2(x1, ye)], Stroke::new(1.2, th.text));
@@ -1752,7 +1925,12 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
             return;
         }
         Tool::Text => {
-            p.text(sp[0], Align2::LEFT_BOTTOM, &d.text, FontId::proportional(14.0), col);
+            let g = p.layout_no_wrap(d.text.clone(), FontId::proportional(d.text_size()), col);
+            let at = sp[0] - vec2(0.0, g.size().y);
+            if let Some(c) = d.look.fill.filter(|c| c[3] > 0) {
+                p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(5.0, 2.0)), 2.0, c32(c));
+            }
+            p.galley(at, g, col);
             if selected {
                 for s in geom(d, sp, main, ym) {
                     p.line_segment(s, Stroke::new(1.0, col.gamma_multiply(0.5)));
@@ -1762,12 +1940,26 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
         }
         _ => {}
     }
-    for s in geom(d, sp, main, ym) {
-        p.line_segment(s, stroke);
+    let segs = geom(d, sp, main, ym);
+    let mut sh = Vec::new();
+    let levels = if d.kind == Tool::Fib { d.look.shown_levels() } else { Vec::new() };
+    let level_col = |c: &Option<[u8; 4]>| c.map(|c| ink(c, th.bg, LINE_MIN)).unwrap_or(col);
+    if d.kind == Tool::Fib {
+        for (s, (_, c)) in segs.iter().zip(&levels) {
+            stroke_segs(&mut sh, &[*s], Stroke::new(stroke.width, level_col(c)), d.look.dash, main);
+        }
+    } else if d.kind == Tool::Arrow && segs.len() > 1 {
+        // 矢じりは刻まない
+        stroke_segs(&mut sh, &segs[..1], stroke, d.look.dash, main);
+        stroke_segs(&mut sh, &segs[1..], stroke, Dash::Solid, main);
+    } else {
+        stroke_segs(&mut sh, &segs, stroke, d.look.dash, main);
     }
+    p.extend(sh);
+    let label = FontId { size: if d.look.size > 0.0 { d.look.size } else { small().size }, ..small() };
     match d.kind {
-        Tool::HLine => {
-            p.text(pos2(main.right() - 6.0, sp[0].y - 3.0), Align2::RIGHT_BOTTOM, fmt_price(d.pts[0].1), small(), col);
+        Tool::HLine if !d.look.no_label => {
+            p.text(pos2(main.right() - 6.0, sp[0].y - 3.0), Align2::RIGHT_BOTTOM, fmt_price(d.pts[0].1), label, col);
         }
         Tool::Xabcd => {
             let pr: Vec<f64> = d.pts.iter().map(|q| q.1).collect();
@@ -1779,7 +1971,7 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
             }
             // (線を結ぶ2点, 比率の分子の区間, 分母の区間)
             for (a, b, num, den) in [(0usize, 2usize, (1usize, 2usize), (0usize, 1usize)), (1, 3, (2, 3), (1, 2)), (2, 4, (3, 4), (2, 3)), (0, 4, (1, 4), (0, 1))] {
-                if sp.len() <= b {
+                if sp.len() <= b || d.look.no_label {
                     continue;
                 }
                 let base = (pr[den.1] - pr[den.0]).abs();
@@ -1797,9 +1989,9 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
         }
         Tool::Fib if sp.len() > 1 => {
             let x0 = sp[0].x.min(sp[1].x);
-            for l in FIB {
-                let price = d.pts[1].1 + (d.pts[0].1 - d.pts[1].1) * l;
-                p.text(pos2(x0 + 4.0, ym.y(price) - 2.0), Align2::LEFT_BOTTOM, format!("{l}  {}", fmt_price(price)), small(), col);
+            for (l, c) in levels.iter().filter(|_| !d.look.no_label) {
+                let price = fib_price(d, *l);
+                p.text(pos2(x0 + 4.0, ym.y(price) - 2.0), Align2::LEFT_BOTTOM, format!("{l}  {}", fmt_price(price)), label.clone(), level_col(c));
             }
             p.line_segment([sp[0], sp[1]], Stroke::new(1.0, col.gamma_multiply(0.4)));
         }
@@ -1817,6 +2009,65 @@ fn paint_drawing(p: &egui::Painter, d: &Drawing, sp: &[Pos2], main: Rect, ym: &Y
 mod tests {
     use super::*;
     use data::Tf;
+
+    #[test]
+    fn dashes_stay_on_screen() {
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
+        let st = Stroke::new(1.5, Color32::WHITE);
+        let count = |segs: &[[Pos2; 2]], d: Dash| {
+            let mut v = Vec::new();
+            stroke_segs(&mut v, segs, st, d, area);
+            v.len()
+        };
+        // 画面のはるか外まで伸びる線でも、刻むのは画面の中だけ
+        let long = [[pos2(-6e6, 300.0), pos2(6e6, 301.0)]];
+        assert_eq!(count(&long, Dash::Solid), 1);
+        assert!((90..=102).contains(&count(&long, Dash::Dash)), "{}", count(&long, Dash::Dash));
+        assert_eq!(count(&[[pos2(0.0, 900.0), pos2(1000.0, 900.0)]], Dash::Dot), 0);
+        assert_eq!(count(&[[pos2(5.0, 5.0), pos2(5.0, 5.0)], [pos2(f32::NAN, 0.0), pos2(1.0, 1.0)]], Dash::Dot), 0);
+        // 短い線をつないだものも、1本の線と同じように間があく
+        let chain: Vec<[Pos2; 2]> = (0..300).map(|i| [pos2(i as f32, 10.0), pos2(i as f32 + 1.0, 10.0)]).collect();
+        let drawn: f32 = { let mut v = Vec::new(); stroke_segs(&mut v, &chain, st, Dash::Dash, area); v.iter().map(|s| if let Shape::LineSegment { points, .. } = s { (points[1] - points[0]).length() } else { 0.0 }).sum() };
+        assert!((170.0..=190.0).contains(&drawn), "{drawn}");
+    }
+
+    #[test]
+    fn fib_levels_can_be_changed() {
+        let mut d = Drawing::new(&Presets::new(), [255; 4], Tf::H1, Tool::Fib, vec![(0, 200.0), (1, 100.0)], String::new());
+        let ym = YMap { top: 0.0, bot: 100.0, lo: 0.0, hi: 400.0, log: false };
+        let main = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 100.0));
+        let sp = [pos2(10.0, 50.0), pos2(60.0, 75.0)];
+        let g = geom(&d, &sp, main, &ym);
+        assert_eq!((g.len(), g[0][0].x, g[0][1].x), (7, 10.0, 500.0));
+        assert_eq!((fib_price(&d, 0.0), fib_price(&d, 1.0), fib_price(&d, 1.618)), (100.0, 200.0, 261.8));
+        d.look.levels = vec![Level { v: 0.5, on: true, color: None }, Level { v: 1.0, on: false, color: None }];
+        d.look.short = true;
+        let g = geom(&d, &sp, main, &ym);
+        assert_eq!((g.len(), g[0][1].x), (1, 60.0));
+    }
+
+    #[test]
+    fn indicator_looks_apply() {
+        let bars: Vec<Bar> = (0..60).map(|i| bar(i * H, 100.0 + (i % 7) as f64)).collect();
+        let mut ind = IndCfg::new(1, IndKind::Builtin("rsi".into()), vec![14.0, 0.0]);
+        let (mut tool, mut pending, mut dr, mut sel, mut al, mut comp, mut out, mut gl) = (Tool::Cursor, vec![], HashMap::new(), None, vec![], HashMap::new(), None, vec![]);
+        let (presets, feeds) = (Presets::new(), HashMap::new());
+        let mut cx = Cx { th: Theme::new(crate::theme::ThemeKind::Sumi, true), tz_min: 0, tool: &mut tool, pending: &mut pending, drawings: &mut dr, selected: &mut sel, alerts: &mut al, scripts: &[], compiled: &mut comp, cross_in: None, cross_out: &mut out, magnet: false, now_ms: 0, active: true, multi: false, draw_color: [255; 4], presets: &presets, reveal: false, global: &mut gl, replay_end: None, pop: false, can_replay: false, feeds: &feeds, keep_tool: false, lock: false, hide_draw: false, hide_legend: false };
+        let plain = Pane::compute(&ind, &bars, None, &mut cx, 0);
+        assert_eq!((plain.levels.len(), plain.out.hlines.len()), (3, 3));
+        slot(&mut ind.look.levels, 1).hide = true;
+        slot(&mut ind.look.levels, 2).v = Some(25.0);
+        *slot(&mut ind.look.plots, 0) = PlotLook { width: 4.0, dash: Dash::Dot, hide: false };
+        let c = Pane::compute(&ind, &bars, None, &mut cx, 0);
+        // 設定の窓には3本とも並び、チャートには消していない2本だけが出る
+        assert_eq!((c.levels.len(), c.out.hlines.iter().map(|h| h.0).collect::<Vec<_>>()), (3, vec![70.0, 25.0]));
+        assert_eq!((c.out.plots[0].width, c.hidden(0)), (4.0, false));
+        // 上げ・下げの色は、その指標だけ変えられる
+        let mut vol = IndCfg::new(2, IndKind::Builtin("volume".into()), vec![20.0]);
+        vol.look.up = Some([1, 2, 3, 255]);
+        let c = Pane::compute(&vol, &bars, None, &mut cx, 0);
+        assert!(c.toned[0] && c.out.plots[0].colors.as_ref().unwrap().contains(&[1, 2, 3, 200]));
+    }
 
     const H: i64 = 3_600_000;
     fn bar(t: i64, c: f64) -> Bar {

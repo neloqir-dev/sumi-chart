@@ -1,5 +1,6 @@
 //! アプリ全体: ツールバー、描画ツール、銘柄リスト、チャートの分割表示、各種の設定窓。
 
+mod looks;
 mod tools;
 
 use crate::chart::{Cx, Pane};
@@ -40,6 +41,8 @@ struct Saved {
     show_side: bool,
     yahoo_proxy: String,
     draw_color: [u8; 4],
+    /// 道具ごとに「次からもこの設定で描く」にした見た目
+    presets: Presets,
     /// お気に入りの道具(この順に並び、1〜9 のキーで選べる)
     favs: Vec<Tool>,
     /// お気に入りバーを出すか(None なら、スマホの大きさのときだけ隠す)・置き場所(空いている幅と高さに対する割合)。端末ごと
@@ -194,6 +197,7 @@ impl Default for Saved {
             show_side: true,
             yahoo_proxy: String::new(),
             draw_color: PALETTE[0],
+            presets: Presets::new(),
             favs: vec![Tool::Trend, Tool::HLine, Tool::Rect, Tool::Fib],
             fav_bar: None,
             fav_pos: None,
@@ -281,6 +285,12 @@ pub struct App {
     last_tool: [Tool; tools::GROUPS.len()],
     /// お気に入りバーの大きさ(前のフレーム)
     fav_size: egui::Vec2,
+    /// 選んだ描画の、細かい設定の窓を開いている
+    draw_cfg: bool,
+    /// 描画を別ウィンドウで選んだときの、その番号
+    sel_pop: Option<usize>,
+    /// この足では隠す設定の描画も、薄く出す
+    reveal: bool,
     /// スマホの大きさの画面(縦でも横でも)
     tiny: bool,
     pending: Vec<(i64, f64)>,
@@ -530,6 +540,9 @@ impl App {
             tool: Tool::Cursor,
             last_tool: tools::GROUPS.map(|g| g.1[0]),
             fav_size: vec2(160.0, 36.0),
+            draw_cfg: false,
+            sel_pop: None,
+            reveal: false,
             tiny: false,
             pending: Vec::new(),
             selected: None,
@@ -1333,7 +1346,7 @@ impl App {
         let mut out = format!("symbol: {}\ntimeframe: {}\ntimes: UTC{:+}\n", data::display(&key.0), key.1.label(), tz as f64 / 60.0);
         let mut ind_lines = String::new();
         let p = self.active();
-        for ind in globals.iter().chain(p.cfg.inds.iter()).filter(|i| i.visible) {
+        for ind in globals.iter().chain(p.cfg.inds.iter()).filter(|i| i.shown(key.1)) {
             let Some(c) = p.cache.get(&ind.uid).filter(|c| c.err.is_none()) else { continue };
             let vals: Vec<String> = c.out.plots.iter().filter(|pl| matches!(pl.kind, sumi_core::PlotKind::Line | sumi_core::PlotKind::Histogram | sumi_core::PlotKind::Dots)).take(6).map(|pl| {
                 let last: Vec<String> = pl.values.iter().rev().take(3).rev().map(|v| fmt_compact(*v)).collect();
@@ -1435,6 +1448,7 @@ impl App {
             layout: usize,
         }
         let Ok(Snap { drawings: dr, panes: cfgs, global_inds: gl, layout }) = serde_json::from_str(snap) else { return };
+        let picked = self.selected.take().and_then(|(s, k)| Some((self.s.drawings.get(&s)?.get(k)?.id, s)));
         self.s.drawings = dr;
         self.s.global_inds = gl;
         if cfgs.len() == self.panes.len() {
@@ -1448,7 +1462,8 @@ impl App {
             self.panes = cfgs.into_iter().map(Pane::new).collect();
         }
         self.set_layout(layout.min(LAYOUTS.len() - 1));
-        self.selected = None;
+        // 同じ描画が残っていれば、選んだままにする(設定の窓を開いたまま、色を戻せるように)
+        self.selected = picked.and_then(|(id, s)| self.s.drawings.get(&s)?.iter().position(|d| d.id == id).map(|k| (s, k)));
         self.pending.clear();
         self.ind_settings = None;
     }
@@ -1979,7 +1994,7 @@ impl App {
         if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             return;
         }
-        if self.ind_settings.take().is_some() {
+        if self.ind_settings.take().is_some() || std::mem::take(&mut self.draw_cfg) {
             return;
         }
         for f in [&mut self.show_settings, &mut self.show_inds, &mut self.show_scripts, &mut self.show_ai, &mut self.show_mt5, &mut self.show_bt, &mut self.show_screener, &mut self.side_sheet] {
@@ -2491,6 +2506,8 @@ impl App {
                 active: true,
                 multi: false,
                 draw_color: self.s.draw_color,
+                presets: &self.s.presets,
+                reveal: self.reveal,
                 global: &mut self.s.global_inds,
                 replay_end: self.replay.as_ref().map(|r| r.end),
                 pop: true,
@@ -2520,6 +2537,11 @@ impl App {
         if self.ind_settings.is_some_and(|(i, _)| i == POP + k) {
             self.ind_settings_window(ui.ctx(), th);
         }
+        if out.activate {
+            self.sel_pop = Some(k);
+        }
+        self.draw_cfg |= out.draw_settings;
+        self.draw_props(ui.ctx(), th, Some(k));
         self.undo_keys(ui.ctx());
         close
     }
@@ -2576,6 +2598,8 @@ impl App {
                 active: i == self.s.active,
                 multi,
                 draw_color: self.s.draw_color,
+                presets: &self.s.presets,
+                reveal: self.reveal,
                 global: &mut self.s.global_inds,
                 replay_end: self.replay.as_ref().map(|r| r.end),
                 pop: false,
@@ -2590,6 +2614,10 @@ impl App {
             if let Some(tm) = cross_out {
                 new_cross = Some((tm, i));
             }
+            if out.activate {
+                self.sel_pop = None;
+            }
+            self.draw_cfg |= out.draw_settings;
             if out.activate && self.s.active != i {
                 self.s.active = i;
                 self.pending.clear();
@@ -2732,12 +2760,12 @@ impl App {
             let multi = self.panes.len() > 1 && !in_pop;
             let pane_tf = if in_pop { self.pops[pi].1.cfg.tf } else { self.panes[pi].cfg.tf };
             let is_global = self.s.global_inds.iter().any(|i| i.uid == uid);
-            let (title, inputs, plots) = (if in_pop { &self.pops[pi].1 } else { &self.panes[pi] }).cache.get(&uid).map(|c| (c.name.clone(), c.inputs.clone(), c.out.plots.iter().map(|p| (p.name.clone(), p.color)).collect::<Vec<_>>())).unwrap_or_default();
+            let (title, inputs, view) = (if in_pop { &self.pops[pi].1 } else { &self.panes[pi] }).cache.get(&uid).map(|c| (c.name.clone(), c.inputs.clone(), Some(looks::IndView::of(c)))).unwrap_or_default();
             let list = if is_global { &mut self.s.global_inds } else if in_pop { &mut self.pops[pi].1.cfg.inds } else { &mut self.panes[pi].cfg.inds };
             let idx = list.iter().position(|i| i.uid == uid);
             if let Some(idx) = idx {
                 let ind = &mut list[idx];
-                fit(ctx, egui::Window::new(t("指標の設定", "Indicator settings")).open(&mut open).collapsible(false).resizable(false), [120.0, 90.0], [320.0, 420.0]).show(ctx, |ui| {
+                looks::half(ctx, egui::Window::new(t("指標の設定", "Indicator settings")).open(&mut open).collapsible(false).resizable(false), 350.0, |ui| {
                     ui.label(egui::RichText::new(title).strong());
                     ui.add_space(4.0);
                     egui::Grid::new("indgrid").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| match &ind.kind {
@@ -2805,30 +2833,10 @@ impl App {
                     if ind.tf.is_some() {
                         ui.label(egui::RichText::new(if ind.tf.is_some_and(|t| t.ms() <= pane_tf.ms()) { t("画面の足の方が長いので、今は画面の足で計算しています", "The chart's timeframe is longer, so the chart's is used") } else { t("上位の足が閉じたところで、新しい値に変わります", "The value changes when the higher bar closes") }).color(th.dim).size(11.0));
                     }
-                    // 色と太さ
-                    if !plots.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(t("色と太さ", "Colors and width")).color(th.dim).size(11.5));
-                        egui::Grid::new("colgrid").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
-                            for (k, (name, shown)) in plots.iter().enumerate().take(8) {
-                                ui.label(if name.is_empty() { format!("{} {}", t("線", "Plot"), k + 1) } else { name.clone() });
-                                let mut col = ind.colors.get(k).copied().flatten().unwrap_or(*shown);
-                                if ui.color_edit_button_srgba_unmultiplied(&mut col).changed() {
-                                    if ind.colors.len() <= k {
-                                        ind.colors.resize(k + 1, None);
-                                    }
-                                    ind.colors[k] = Some(col);
-                                }
-                                ui.end_row();
-                            }
-                            ui.label(t("線の太さ", "Line width"));
-                            let mut w = if ind.width > 0.0 { ind.width } else { 1.5 };
-                            if ui.add(egui::DragValue::new(&mut w).range(0.5..=6.0).speed(0.1)).changed() {
-                                ind.width = w;
-                            }
-                            ui.end_row();
-                        });
+                    if let Some(v) = &view {
+                        looks::ind_looks(ui, th, ind, v);
                     }
+                    looks::tf_picker(ui, th, &mut ind.hide_tf, pane_tf);
                     if multi {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(t("表示する画面", "Show on")).color(th.dim).size(11.5));
@@ -2845,14 +2853,17 @@ impl App {
                         }
                     }
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t("既定値に戻す", "Defaults")).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(t("数値を戻す", "Reset inputs")).clicked() {
                             ind.params = match &ind.kind {
                                 IndKind::Builtin(id) => indicators::find(id).map(indicators::defaults).unwrap_or_default(),
                                 IndKind::Script(_) => inputs.iter().map(|i| i.default).collect(),
                             };
+                        }
+                        if ui.button(t("見た目を戻す", "Reset look")).clicked() {
                             ind.colors.clear();
                             ind.width = 0.0;
+                            ind.look = IndLook::default();
                         }
                         if ui.button(t("チャートから外す", "Remove")).clicked() {
                             remove = true;
@@ -3172,7 +3183,7 @@ impl App {
                         }
                     });
                     ui.add_space(6.0);
-                    note(ui, t("指標の線の色は、チャート左上の指標名にある歯車から変えられます。描画の色は左の色見本から。", "Indicator colors: gear next to the indicator name on the chart. Drawing colors: swatches on the left."));
+                    note(ui, t("指標の色や太さは、チャート左上の指標名にある歯車から。描画は、線をダブルクリックすると、色・線の種類・出す時間足を変えられます。", "Indicator colors: gear next to the indicator name on the chart. Drawing colors: swatches on the left."));
                     note(ui, t("CSV(日時,始値,高値,安値,終値[,出来高])は、窓にドロップすると開けます。", "Drop a CSV (time,open,high,low,close[,volume]) onto the window to open it."));
                     note(ui, t("暗号資産: Binance 公開データ(リアルタイム) / 株・FX・指数: Yahoo Finance(15秒ごと、取引所により遅延あり)", "Crypto: Binance public data (realtime) · Stocks/FX: Yahoo Finance (15s polling, may be delayed)"));
                 }
@@ -3437,32 +3448,7 @@ impl App {
             self.show_scripts = true;
         }
 
-        // 選択中の描画
-        if let Some((sym, k)) = self.selected.clone() {
-            if let Some(d) = self.s.drawings.get_mut(&sym).and_then(|l| l.get_mut(k)) {
-                let mut delete = false;
-                egui::Area::new(egui::Id::unique("drawprops")).anchor(Align2::CENTER_BOTTOM, [0.0, -34.0]).order(egui::Order::Foreground).show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(d.kind.name()).size(12.0));
-                            if d.kind == Tool::Text {
-                                ui.add(egui::TextEdit::singleline(&mut d.text).desired_width(160.0));
-                            }
-                            ui.add(egui::DragValue::new(&mut d.width).range(0.5..=6.0).speed(0.1).prefix(t("太さ ", "w ")));
-                            if ui.button(t("消す", "Delete")).clicked() {
-                                delete = true;
-                            }
-                        });
-                    });
-                });
-                if delete {
-                    self.s.drawings.get_mut(&sym).map(|l| l.remove(k));
-                    self.selected = None;
-                }
-            } else {
-                self.selected = None;
-            }
-        }
+        self.draw_props(ctx, th, None);
     }
 
     // ───────────── スクリーナー ─────────────
@@ -4068,7 +4054,7 @@ impl eframe::App for App {
             for c in &p.cfg.compare {
                 self.hub.ensure(&(c.clone(), p.cfg.tf), now);
             }
-            for tf in p.cfg.inds.iter().chain(&self.s.global_inds).filter(|i| i.visible).filter_map(|i| i.tf).filter(|t| t.ms() > p.cfg.tf.ms()) {
+            for tf in p.cfg.inds.iter().chain(&self.s.global_inds).filter(|i| i.shown(p.cfg.tf)).filter_map(|i| i.tf).filter(|t| t.ms() > p.cfg.tf.ms()) {
                 self.hub.ensure(&(sym.clone(), tf), now);
             }
         }

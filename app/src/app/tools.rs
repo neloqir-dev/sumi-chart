@@ -10,7 +10,7 @@ pub(super) const GROUPS: [(&str, &[Tool]); 3] = [
     ("study", &[Tool::Fib, Tool::Position, Tool::Measure, Tool::Xabcd]),
 ];
 
-const SWATCHES: [[u8; 4]; 6] = [PALETTE[0], PALETTE[6], PALETTE[1], PALETTE[3], PALETTE[2], [230, 223, 208, 255]];
+pub(super) const SWATCHES: [[u8; 4]; 6] = [PALETTE[0], PALETTE[6], PALETTE[1], PALETTE[3], PALETTE[2], [230, 223, 208, 255]];
 const NUMS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 /// お気に入りバーの、つかむ所の幅
 const GRIP: f32 = 18.0;
@@ -241,6 +241,12 @@ impl App {
         if row(ui, Opt::Hide, self.s.hide_draw, t("描画をすべて隠す", "Hide all drawings")) {
             self.s.hide_draw = !self.s.hide_draw;
         }
+        // 時間足の設定で、いまの足には出ていない描画
+        let (sym, tf) = { let c = &self.active().cfg; (c.symbol.clone(), c.tf) };
+        let off = self.s.drawings.get(&sym).map_or(0, |l| l.iter().filter(|d| d.hide_tf.contains(&tf)).count());
+        if (off > 0 || self.reveal) && row(ui, Opt::Reveal, self.reveal, &format!("{} ({off})", t("この足で隠れている描画も出す", "Show ones hidden here"))) {
+            self.reveal = !self.reveal;
+        }
         ui.separator();
         if row(ui, Opt::Wipe, false, t("この銘柄の描画をすべて消す", "Remove all on this symbol")) {
             let sym = self.active().cfg.symbol.clone();
@@ -264,14 +270,30 @@ impl App {
                     ui.painter().rect_stroke(sw.expand(3.0), 2.0, Stroke::new(1.2, if self.s.draw_color == col { th.text } else { th.dim }), StrokeKind::Outside);
                 }
                 if resp.clicked() {
-                    self.s.draw_color = col;
-                    if let Some(d) = self.selected.as_ref().and_then(|(s, k)| self.s.drawings.get_mut(s)?.get_mut(*k)) {
-                        d.color = col;
-                    }
+                    self.set_draw_color(col);
                     ui.close();
                 }
             }
         });
+        ui.separator();
+        note_custom(ui, th);
+        let mut c = self.s.draw_color;
+        let mut v = Color32::from_rgb(c[0], c[1], c[2]);
+        ui.spacing_mut().slider_width = 200.0;
+        if egui::color_picker::color_picker_color32(ui, &mut v, egui::color_picker::Alpha::Opaque) {
+            let x = v.to_array();
+            c = [x[0], x[1], x[2], 255];
+            self.set_draw_color(c);
+        }
+    }
+
+    /// 描く色を決める。選んでいる描画があれば、それも変える。道具ごとに覚えた色より、あとから選んだこちらを使う
+    fn set_draw_color(&mut self, col: [u8; 4]) {
+        self.s.draw_color = col;
+        self.s.presets.values_mut().for_each(|p| p.color = None);
+        if let Some(d) = self.selected.as_ref().and_then(|(s, k)| self.s.drawings.get_mut(s)?.get_mut(*k)) {
+            d.color = col;
+        }
     }
 
     // ───────────── お気に入りバー ─────────────
@@ -374,6 +396,10 @@ impl App {
     }
 }
 
+fn note_custom(ui: &mut Ui, th: &Theme) {
+    ui.label(egui::RichText::new(t("好きな色", "Any color")).color(th.dim).size(11.0));
+}
+
 /// 「押すと一覧が開く」の印(右下の小さな三角)
 fn more_mark(ui: &Ui, r: Rect, col: Color32) {
     let q = r.right_bottom() - vec2(2.0, 3.0);
@@ -400,7 +426,7 @@ fn star(p: &egui::Painter, c: Pos2, size: f32, col: Color32, fill: bool) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Opt { Magnet, Keep, Lock, Hide, Wipe }
+enum Opt { Magnet, Keep, Lock, Hide, Reveal, Wipe }
 
 fn opt_icon(p: &egui::Painter, c: Pos2, o: Opt, col: Color32) {
     let s = Stroke::new(1.4, col);
@@ -430,14 +456,16 @@ fn opt_icon(p: &egui::Painter, c: Pos2, o: Opt, col: Color32) {
             }).collect();
             p.line(arc, s);
         }
-        Opt::Hide => {
+        Opt::Hide | Opt::Reveal => {
             let eye: Vec<Pos2> = (0..=20).map(|k| {
                 let a = std::f32::consts::TAU * k as f32 / 20.0;
                 c + vec2(8.0 * a.cos(), 4.5 * a.sin())
             }).collect();
             p.line(eye, s);
             p.circle_filled(c, 1.8, col);
-            p.line_segment([c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)], s);
+            if o == Opt::Hide {
+                p.line_segment([c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)], s);
+            }
         }
         Opt::Wipe => {
             p.line_segment([c + vec2(-6.5, -5.0), c + vec2(6.5, -5.0)], s);

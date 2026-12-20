@@ -50,6 +50,10 @@ fn merge_at(path: &mut Vec<String>, b: &Value, l: &Value, r: &Value) -> Value {
             if path.len() == 1 && path[0] == "panes" {
                 return Value::Array(merge_positional(path, ba, la, ra));
             }
+            // 段や線ごとの見た目は並び順に意味があるので、まとめて1つの値として扱う
+            if path.last().is_some_and(|k| matches!(k.as_str(), "levels" | "plots" | "fills")) {
+                return l.clone();
+            }
             match item_key(ba, la, ra) {
                 Some(key) => Value::Array(merge_items(path, key, ba, la, ra)),
                 // 数の並びなどは1つの値。両方が変えたらこの端末の値
