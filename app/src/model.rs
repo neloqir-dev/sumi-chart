@@ -25,7 +25,10 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [Tool::Cursor, Tool::Trend, Tool::Ray, Tool::ExtLine, Tool::Arrow, Tool::HLine, Tool::VLine, Tool::Rect, Tool::Ellipse, Tool::Channel, Tool::Fib, Tool::Position, Tool::Xabcd, Tool::Measure, Tool::Text, Tool::Brush];
+    /// 説明を省いた短い名前(一覧に出す)
+    pub fn short(self) -> &'static str {
+        self.name().split(['(', ':', '・']).next().unwrap_or("").trim()
+    }
 
     /// 置く点の数。Brush はなぞった分だけ
     pub fn points(self) -> usize {

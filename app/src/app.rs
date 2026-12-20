@@ -1,5 +1,7 @@
 //! アプリ全体: ツールバー、描画ツール、銘柄リスト、チャートの分割表示、各種の設定窓。
 
+mod tools;
+
 use crate::chart::{Cx, Pane};
 use crate::net::{self, Net, NetMsg};
 use serde_json::{json, Value};
@@ -38,6 +40,11 @@ struct Saved {
     show_side: bool,
     yahoo_proxy: String,
     draw_color: [u8; 4],
+    /// お気に入りの道具(この順に並び、1〜9 のキーで選べる)
+    favs: Vec<Tool>,
+    /// お気に入りバーを出すか(None なら、スマホの大きさのときだけ隠す)・置き場所(空いている幅と高さに対する割合)。端末ごと
+    fav_bar: Option<bool>,
+    fav_pos: Option<[f32; 2]>,
     next_uid: u64,
     english: bool,
     /// 銘柄リスト(複数持てる)
@@ -87,7 +94,7 @@ struct Saved {
 const POP: usize = 1000;
 
 /// 端末ごとに持つ項目。同期では送らないし、受け取っても上書きしない
-const LOCAL_KEYS: [&str; 19] = ["sync_uid", "sync_backup", "pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
+const LOCAL_KEYS: [&str; 21] = ["fav_bar", "fav_pos", "sync_uid", "sync_backup", "pops", "alert_webhook", "sync_url", "sync_key", "sync_manual_only", "sync_token", "sync_base", "sync_hash", "sync_backend", "fb", "fb_session", "ai_key", "yahoo_proxy", "show_side", "watch", "active", "sync_rev"];
 
 /// 新しい番号。ほかの端末と同期しても重ならないよう、時刻と乱数から作る
 fn fresh_uid(next: &mut u64) -> u64 {
@@ -187,6 +194,9 @@ impl Default for Saved {
             show_side: true,
             yahoo_proxy: String::new(),
             draw_color: PALETTE[0],
+            favs: vec![Tool::Trend, Tool::HLine, Tool::Rect, Tool::Fib],
+            fav_bar: None,
+            fav_pos: None,
             next_uid: 100,
             english: false,
         }
@@ -267,6 +277,12 @@ pub struct App {
     solo: bool,
     hub: Hub,
     tool: Tool,
+    /// まとめた道具ごとに、最後に使ったもの(左のバーに出す絵)
+    last_tool: [Tool; tools::GROUPS.len()],
+    /// お気に入りバーの大きさ(前のフレーム)
+    fav_size: egui::Vec2,
+    /// スマホの大きさの画面(縦でも横でも)
+    tiny: bool,
     pending: Vec<(i64, f64)>,
     selected: Option<(String, usize)>,
     compiled: HashMap<String, (u64, Result<Script, String>)>,
@@ -512,6 +528,9 @@ impl App {
             s,
             panes,
             tool: Tool::Cursor,
+            last_tool: tools::GROUPS.map(|g| g.1[0]),
+            fav_size: vec2(160.0, 36.0),
+            tiny: false,
             pending: Vec::new(),
             selected: None,
             compiled: HashMap::new(),
@@ -1481,7 +1500,7 @@ impl App {
         self.undo_keys(ctx);
     }
 
-    /// ⌘/Ctrl+Z など。別ウィンドウの中でも効くよう、窓ごとに呼ぶ
+    /// ⌘/Ctrl+Z と、道具を選ぶキー。別ウィンドウの中でも効くよう、窓ごとに呼ぶ
     fn undo_keys(&mut self, ctx: &egui::Context) {
         if !ctx.egui_wants_keyboard_input() {
             let (z, y, shift) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::Z), i.modifiers.command && i.key_pressed(egui::Key::Y), i.modifiers.shift));
@@ -1489,6 +1508,7 @@ impl App {
                 self.step_history(y || shift);
             }
         }
+        self.tool_keys(ctx);
     }
 
     /// ドロップされたファイル。指標スクリプトらしければスクリプトとして、そうでなければ足データとして開く
@@ -1966,135 +1986,6 @@ impl App {
             if *f {
                 *f = false;
                 return;
-            }
-        }
-    }
-
-    // ───────────── 左の描画ツール ─────────────
-    fn tool_rail(&mut self, ui: &mut Ui, th: &Theme) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add_space(4.0);
-        for tool in Tool::ALL {
-            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
-            let on = self.tool == tool;
-            if on {
-                ui.painter().rect_filled(r, 2.0, th.raised);
-                ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0, th.accent));
-            } else if resp.hovered() {
-                ui.painter().rect_filled(r, 2.0, th.raised.gamma_multiply(0.6));
-            }
-            tool_icon(ui.painter(), r, tool, if on { th.accent } else if resp.hovered() { th.text } else { th.dim });
-            if resp.clicked() {
-                self.tool = tool;
-                self.pending.clear();
-            }
-            resp.on_hover_text(tool.name());
-            if tool == Tool::Cursor {
-                ui.separator();
-            }
-        }
-        ui.separator();
-        let (r, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
-        if self.s.magnet {
-            ui.painter().rect_filled(r, 2.0, th.raised);
-        }
-        let col = if self.s.magnet { th.accent } else { th.dim };
-        let c = r.center();
-        let st = Stroke::new(1.6, col);
-        let arc: Vec<Pos2> = (0..=10).map(|k| {
-            let a = std::f32::consts::PI * k as f32 / 10.0;
-            c + vec2(-5.5 * a.cos(), 1.0 + 5.5 * a.sin())
-        }).collect();
-        ui.painter().line(arc, st);
-        ui.painter().line_segment([c + vec2(-5.5, -6.0), c + vec2(-5.5, 1.0)], st);
-        ui.painter().line_segment([c + vec2(5.5, -6.0), c + vec2(5.5, 1.0)], st);
-        if resp.clicked() {
-            self.s.magnet = !self.s.magnet;
-        }
-        resp.on_hover_text(t("マグネット: 始値・高値・安値・終値に吸着", "Magnet: snap to OHLC"));
-        // 連続描画・ロック・非表示・一括削除
-        let mut wipe = false;
-        for kind in 0..4u8 {
-            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
-            let on = match kind {
-                0 => self.s.keep_tool,
-                1 => self.s.lock_draw,
-                2 => self.s.hide_draw,
-                _ => false,
-            };
-            if on {
-                ui.painter().rect_filled(r, 2.0, th.raised);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(r, 2.0, th.raised.gamma_multiply(0.6));
-            }
-            let col = if on { th.accent } else if resp.hovered() { th.text } else { th.dim };
-            let (c, s, p) = (r.center(), Stroke::new(1.4, col), ui.painter());
-            match kind {
-                0 => {
-                    p.line_segment([c + vec2(-7.0, 6.0), c + vec2(3.0, -4.0)], s);
-                    p.line_segment([c + vec2(4.0, -6.0), c + vec2(8.0, -6.0)], s);
-                    p.line_segment([c + vec2(6.0, -8.0), c + vec2(6.0, -4.0)], s);
-                    p.line_segment([c + vec2(4.0, 5.0), c + vec2(8.0, 5.0)], s);
-                    p.line_segment([c + vec2(6.0, 3.0), c + vec2(6.0, 7.0)], s);
-                }
-                1 => {
-                    p.rect_stroke(Rect::from_center_size(c + vec2(0.0, 2.5), vec2(12.0, 9.0)), 1.0, s, StrokeKind::Middle);
-                    let arc: Vec<Pos2> = (0..=8).map(|k| {
-                        let a = std::f32::consts::PI * (1.0 + k as f32 / 8.0);
-                        c + vec2(3.5 * a.cos(), -2.0 + 4.5 * a.sin())
-                    }).collect();
-                    p.line(arc, s);
-                }
-                2 => {
-                    let eye: Vec<Pos2> = (0..=20).map(|k| {
-                        let a = std::f32::consts::TAU * k as f32 / 20.0;
-                        c + vec2(8.0 * a.cos(), 4.5 * a.sin())
-                    }).collect();
-                    p.line(eye, s);
-                    p.circle_filled(c, 1.8, col);
-                    p.line_segment([c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)], s);
-                }
-                _ => {
-                    p.line_segment([c + vec2(-6.5, -5.0), c + vec2(6.5, -5.0)], s);
-                    p.line_segment([c + vec2(-2.0, -7.5), c + vec2(2.0, -7.5)], s);
-                    p.line(vec![c + vec2(-5.0, -5.0), c + vec2(-4.0, 7.5), c + vec2(4.0, 7.5), c + vec2(5.0, -5.0)], s);
-                }
-            }
-            if resp.clicked() {
-                match kind {
-                    0 => self.s.keep_tool = !self.s.keep_tool,
-                    1 => self.s.lock_draw = !self.s.lock_draw,
-                    2 => self.s.hide_draw = !self.s.hide_draw,
-                    _ => wipe = true,
-                }
-            }
-            resp.on_hover_text(match kind {
-                0 => t("連続描画: 描いたあとも同じ道具のままにする", "Stay in drawing mode"),
-                1 => t("描画をロック: 動かせないようにする", "Lock drawings"),
-                2 => t("描画をすべて隠す", "Hide all drawings"),
-                _ => t("この銘柄の描画をすべて消す(元に戻せます)", "Remove all drawings on this symbol (undoable)"),
-            });
-        }
-        if wipe {
-            let sym = self.active().cfg.symbol.clone();
-            self.s.drawings.remove(&sym);
-            self.selected = None;
-        }
-        ui.add_space(4.0);
-        for col in [PALETTE[0], PALETTE[6], PALETTE[1], PALETTE[3], PALETTE[2], [230, 223, 208, 255]] {
-            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 14.0), Sense::click());
-            let sw = Rect::from_center_size(r.center(), vec2(16.0, 8.0));
-            ui.painter().rect_filled(sw, 1.0, ink(col, th.panel, LINE_MIN));
-            if self.s.draw_color == col {
-                ui.painter().rect_stroke(sw.expand(2.0), 1.0, Stroke::new(1.0, th.text), StrokeKind::Outside);
-            }
-            if resp.clicked() {
-                self.s.draw_color = col;
-                if let Some((s, k)) = &self.selected {
-                    if let Some(d) = self.s.drawings.get_mut(s).and_then(|l| l.get_mut(*k)) {
-                        d.color = col;
-                    }
-                }
             }
         }
     }
@@ -4149,96 +4040,6 @@ fn crossed(last: Option<f64>, price: f64, line: f64) -> bool {
     last.is_some_and(|l| l != line && (l - line) * (price - line) <= 0.0)
 }
 
-fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, col: Color32) {
-    let c = r.center();
-    let s = Stroke::new(1.4, col);
-    let dot = |q: Pos2| {
-        p.circle_filled(q, 2.2, col);
-    };
-    match tool {
-        Tool::Cursor => {
-            for (a, b) in [(vec2(-8.0, 0.0), vec2(-2.5, 0.0)), (vec2(2.5, 0.0), vec2(8.0, 0.0)), (vec2(0.0, -8.0), vec2(0.0, -2.5)), (vec2(0.0, 2.5), vec2(0.0, 8.0))] {
-                p.line_segment([c + a, c + b], s);
-            }
-        }
-        Tool::Trend => {
-            p.line_segment([c + vec2(-7.0, 6.0), c + vec2(7.0, -6.0)], s);
-            dot(c + vec2(-7.0, 6.0));
-            dot(c + vec2(7.0, -6.0));
-        }
-        Tool::Ray => {
-            p.line_segment([c + vec2(-7.0, 5.0), c + vec2(9.0, -6.0)], s);
-            dot(c + vec2(-7.0, 5.0));
-        }
-        Tool::HLine => {
-            p.line_segment([c + vec2(-9.0, 0.0), c + vec2(9.0, 0.0)], s);
-            dot(c);
-        }
-        Tool::VLine => {
-            p.line_segment([c + vec2(0.0, -9.0), c + vec2(0.0, 9.0)], s);
-            dot(c);
-        }
-        Tool::Rect => {
-            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 11.0)), 0.0, s, StrokeKind::Middle);
-        }
-        Tool::Channel => {
-            p.line_segment([c + vec2(-8.0, 2.0), c + vec2(8.0, -7.0)], s);
-            p.line_segment([c + vec2(-8.0, 8.0), c + vec2(8.0, -1.0)], s);
-        }
-        Tool::Fib => {
-            for (k, y) in [-7.0, -2.5, 1.0, 7.0].into_iter().enumerate() {
-                p.line_segment([c + vec2(-8.0, y), c + vec2(8.0, y)], Stroke::new(if k == 0 || k == 3 { 1.4 } else { 1.0 }, col));
-            }
-        }
-        Tool::Measure => {
-            p.line_segment([c + vec2(0.0, -8.0), c + vec2(0.0, 8.0)], s);
-            for sy in [-1.0, 1.0] {
-                p.line_segment([c + vec2(0.0, 8.0 * sy), c + vec2(-3.5, 4.0 * sy)], s);
-                p.line_segment([c + vec2(0.0, 8.0 * sy), c + vec2(3.5, 4.0 * sy)], s);
-            }
-            p.line_segment([c + vec2(-8.0, 0.0), c + vec2(-4.0, 0.0)], s);
-            p.line_segment([c + vec2(4.0, 0.0), c + vec2(8.0, 0.0)], s);
-        }
-        Tool::Text => {
-            p.line_segment([c + vec2(-6.0, -7.0), c + vec2(6.0, -7.0)], s);
-            p.line_segment([c + vec2(0.0, -7.0), c + vec2(0.0, 7.0)], s);
-        }
-        Tool::Arrow => {
-            let (a, b) = (c + vec2(-7.0, 6.0), c + vec2(7.0, -6.0));
-            p.line_segment([a, b], s);
-            p.line_segment([b, b + vec2(-6.5, 0.5)], s);
-            p.line_segment([b, b + vec2(-0.5, 6.5)], s);
-        }
-        Tool::ExtLine => {
-            p.line_segment([c + vec2(-9.0, 7.0), c + vec2(9.0, -7.0)], s);
-            dot(c + vec2(-3.5, 2.7));
-            dot(c + vec2(3.5, -2.7));
-        }
-        Tool::Xabcd => {
-            let pts = [c + vec2(-9.0, 6.0), c + vec2(-5.0, -7.0), c + vec2(0.0, 1.0), c + vec2(4.0, -5.0), c + vec2(9.0, 7.0)];
-            p.line(pts.to_vec(), s);
-            p.line_segment([pts[0], pts[2]], Stroke::new(1.0, col.gamma_multiply(0.6)));
-            p.line_segment([pts[2], pts[4]], Stroke::new(1.0, col.gamma_multiply(0.6)));
-        }
-        Tool::Position => {
-            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -8.0), c + vec2(7.0, 1.0)), 0.0, s, StrokeKind::Middle);
-            p.rect_filled(Rect::from_min_max(c + vec2(-7.0, 1.0), c + vec2(7.0, 6.0)), 0.0, col.gamma_multiply(0.55));
-            p.line_segment([c + vec2(-9.0, 1.0), c + vec2(9.0, 1.0)], s);
-        }
-        Tool::Ellipse => {
-            let pts: Vec<Pos2> = (0..=24).map(|k| {
-                let a = std::f32::consts::TAU * k as f32 / 24.0;
-                c + vec2(a.cos() * 8.0, a.sin() * 5.5)
-            }).collect();
-            p.line(pts, s);
-        }
-        Tool::Brush => {
-            let pts: Vec<Pos2> = (0..=16).map(|k| c + vec2(-8.0 + k as f32, (k as f32 * 0.75).sin() * 4.5)).collect();
-            p.line(pts, s);
-        }
-    }
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -4277,6 +4078,7 @@ impl eframe::App for App {
             self.show_toasts(&ctx, &th, now);
             return;
         }
+        self.tiny = ctx.content_rect().size().min_elem() < 500.0;
         self.undo_tick(&ctx, now);
         // 画像を撮っているあいだは、チャートに重なるものを出さない
         if self.shot.is_none() {
@@ -4322,6 +4124,7 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame().show(ui, |ui| self.grid(ui, &th, now_ms));
         self.pop_windows(&ctx, &th, now_ms);
         if self.shot.is_none() {
+            self.fav_bar(&ctx, &th);
             self.windows(&ctx, &th);
             self.show_toasts(&ctx, &th, now);
         }
